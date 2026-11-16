@@ -1,6 +1,6 @@
 ---
 name: postmessage_security
-version: "0.5"
+version: "0.6"
 description: postMessage origin validation failures — receivers that trust event.data without checking event.origin, wildcard targetOrigin ('*'), weak substring/regex origin checks, sender targetOrigin bypass via URL-parser host normalization (numeric IPv4 like 2130706433 → 127.0.0.1), and listeners that start OAuth / navigate to authorize URLs (escalating sibling XSS into code theft) that allow cross-origin message injection or secret leakage (CWE-345, CWE-346)
 ---
 
@@ -81,6 +81,7 @@ For each listener hit: confirm whether **every** code path that reads `event.dat
 - `startsWith('https://legit.com')` accepts `https://legit.com.evil`.
 - `endsWith('.legit.com')` accepts `https://evil-legit.com`.
 - **Sender `targetOrigin` validated by a host regex, then re-normalized by the browser's URL parser** (parser differential): the regex runs on the raw string, but `postMessage` parses `targetOrigin` through the WHATWG URL parser, which reads a **numeric host as IPv4 and re-serializes it in dotted form** — `2130706433`, `0x7f000001`, `0177.0.0.1`, and short form `127.1` all become `127.0.0.1`. A "subdomains of target.com" check like `/^https?:\/\/[^.]+\.target\.com/` **passes** `http://2130706433/.target.com` (the `[^.]+` label matcher eats `2130706433/` because a `/` is not a `.`), yet the parsed host is `127.0.0.1` and `/.target.com` is an ignored path → the payload (token/PII) is delivered to the attacker's origin. **An `^…$` anchor does not fix this** (the PoC regex is anchored); the defeaters are the `[^.]+`/`[^/]+` label matcher and any host check that does not re-parse + canonicalize the host. Full IPv4/IPv6 encoding table in `ssrf.md`.
+- **Self-origin comparison bypassed by an attacker-forced opaque origin**: `e.origin === window.origin` / `=== self.origin` passes whenever both serialize to the opaque **`"null"`** origin. An attacker forces the listener's document to an opaque origin by loading it in a sandboxed iframe (`sandbox="allow-scripts"` without `allow-same-origin`) or a sandboxed popup, then posts from another opaque-origin frame — both sides read `"null"`, so the check is a tautology; `X-Frame-Options` (a framing-only control) does not stop the sandboxed-popup path. Fix: match `e.origin` against an explicit allowlist of expected origins, reject `"null"`, and validate `e.source` + message shape. (`location.origin` stays URL-derived and is **not** `"null"` in a sandboxed document, so `=== location.origin` is not this bug.) Impact is bounded — see Severity / Triage.
 - `event.data.url` or `event.data.html` passed to navigation or DOM sinks after weak origin validation.
 - Reply messages echoing session/auth fields to `event.source.postMessage(response, '*')`.
 - **`location.href` / `window.location` / `document.URL` in a postMessage reply (OAuth URL-leak gadget).** A listener with weak/no origin check that answers with the **current page URL** — `e.source.postMessage({ href: location.href }, '*')`, `postMessage(location.href, '*')`, `{ url: window.location.toString() }`, or syncing `last-url` into a storage iframe any parent can read — turns any page that still holds `?code=` / `#access_token=` / `#id_token=` into **one-click code/token theft** without an XSS sink. **Do not CLOSE** as "Informational URL disclosure" or "no XSS." Severity is **High–Critical** when the same origin hosts OAuth callback/error/login routes (or third-party widgets load on those routes). Cross-ref `oauth_oidc_misconfiguration.md` (non-happy-path retention). **SAFE**: never echo full `location` cross-origin; if a resize/ping reply is needed, return only typed non-sensitive fields after an exact origin allowlist.
@@ -209,12 +210,13 @@ def on_message(message, origin):
 - `postMessage(secrets, '*')` on pages handling auth/session → **High** (cross-origin secret leak to any recipient origin).
 - **Reply includes `location.href` / full URL** (no/weak origin check), especially on OAuth callback, login, or shared site chrome → **High–Critical** (authorization-code / access-token theft gadget). **Do not** downgrade to Info because there is no XSS sink.
 - Weak `indexOf` / `startsWith` / unanchored regex with sensitive actions → **Medium–High** (bypassable with crafted hostnames).
+- Self-origin check (`e.origin === window.origin` / `self.origin`) gating `innerHTML` / `eval` / navigation → **Medium** by default: exploiting it forces the listener into an opaque origin, where the injected script cannot read the site's cookies or storage (`document.cookie` / `localStorage` throw). Raise to **High** only when that document still exposes sensitive data (e.g. page content rendered with the user's session, or data the handler sends to `parent` / `opener`) or the handler performs a privileged action.
 - Origin check present, `e.data` only drives non-executable UI state (validated enum), strict schema → **Low** or **FALSE POSITIVE**.
 - Listener on static public widget with only `postMessage({ height: n })` and strict origin + no secrets/URLs in replies → **Info** (defense-in-depth still recommend exact match).
 
 ## Common False Alarms
 
-- Listeners that return immediately unless `e.origin === '<constant>'` (or Set.has) on all paths — including early returns before any `e.data` access.
+- Listeners that return immediately unless `e.origin === '<constant>'` (or Set.has) on all paths — including early returns before any `e.data` access. A comparison to `window.origin` / `self.origin` is **not** a constant (it is `"null"` in an attacker-forced opaque context) — see the opaque-origin bypass above.
 - `postMessage` with hardcoded non-wildcard targetOrigin matching the iframe's static `src`.
 - Same-origin-only messaging (`window.postMessage(data, window.location.origin)`) on pages with no cross-origin embeds — low cross-origin exposure (still avoid wildcards).
 - Workers / service workers using `MessagePort` between same-origin contexts only — different threat model unless port is transferred cross-origin.

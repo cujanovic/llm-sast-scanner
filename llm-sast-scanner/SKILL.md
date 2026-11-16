@@ -7,7 +7,7 @@ description: >
   code review of any language or framework.   Covers 106 vulnerability classes across web, API, auth, mobile, cloud/infrastructure, AI/LLM, and logic layers.
   Accepts optional tagged arguments, e.g. "llm-sast-scanner adv=critical,high" for adversarial validation.
 metadata:
-  version: "1.51.6"
+  version: "1.51.7"
   domain: application-security
   references: 106 vulnerability knowledge bases
 ---
@@ -844,7 +844,7 @@ A record whose downgrade is voided is rated as if it were absent: from its class
 **Context:** context/<file>.md — <only if an external-context file influenced this verdict/severity; omit otherwise>
 ```
 
-**Render each field on its own line.** Write every field of the record — including `Worker record:`, `Entry point:` and a merge's `Also:` line when a consolidating report adds them — as its own Markdown block: bold the label with the colon inside it (`**CWE:**`, `**File:**`, `**Impact:**`, …) and leave a blank line between fields, so each renders on its own line instead of collapsing into one run-on paragraph. Keep `**Flow:**` on a single line (every hop on that one line) and write `**Evidence:**` as a fenced code block. Never turn a field into a bullet-list item or a heading — the bold label is the only markup a field line carries, and a heading inside a record would end the block.
+**Render each field on its own line.** Write every field of the record — including `Worker record:`, `Entry point:` and a merge's `Also:` line when a consolidating report adds them — as its own Markdown block: bold the label with the colon inside it (`**CWE:**`, `**File:**`, `**Impact:**`, …) and leave a blank line between fields, so each renders on its own line instead of collapsing into one run-on paragraph. Keep `**Flow:**` on a single line (every hop on that one line) and write `**Evidence:**` as a fenced code block whose opening fence is tagged with the cited file's source language, inferred from its extension (`ts`, `tsx`, `js`, `py`, `go`, `php`, `rb`, `java`, `cs`, `hcl`, `yaml`, `json`, `sql`, `sh`, …) — including when a consolidation step renders the Evidence block programmatically from the source file, where the fence tag is derived from that file's extension rather than a fixed `text` — so the snippet renders syntax-highlighted; tag it `text` only when the snippet has no source language. Never turn a field into a bullet-list item or a heading — the bold label is the only markup a field line carries, and a heading inside a record would end the block.
 
 **`Reference:` — tag the reference with its version.** Append the loaded reference file's frontmatter `version` in parentheses as `(vX.Y)` — e.g. `references/server_side_prototype_pollution.md (v0.1)` — so the report records which knowledge-base version produced the verdict. When a finding cites multiple references on one line, each reference carries its own version tag.
 

@@ -1,6 +1,6 @@
 ---
 name: ssrf
-version: "0.11"
+version: "0.12"
 description: Server-Side Request Forgery detection (CWE-918) — including DNS-only resolve severity cap, header-gated cloud metadata/credential endpoints (GCP/Azure/IMDSv2 headers, ECS/EKS/Lambda credential env-vars), non-HTTP outbound sinks (gRPC target strings, WebSocket clients, service-mesh sidecar / Envoy admin), IPFS gateway / Kubo node RPC (:5001) targets, and response-written-to-disk "disk-spill" write/RCE sinks (Content-Disposition / URL-basename naming, path traversal, zip-slip, temp-symlink race, cache/WSDL poisoning, deserialization)
 ---
 
@@ -1314,7 +1314,7 @@ Reaching the internal service is only the first half of SSRF. The second half is
 - **Path traversal → arbitrary write** — a `../` in the `Content-Disposition` filename, the URL basename, or an object-store **key** escapes the intended directory and writes anywhere the process can (`cron.d`, startup files, `authorized_keys`, app code) → RCE. The canonical sink is an object-store/download loader that joins a remote key into a local path with no `..` check (`file_path = f"{dir}/{key}"`, `path.join(dir, entry.path)`).
 - **Temp / symlink race** — a predictable `0666` temp created without `O_EXCL`/`O_NOFOLLOW`: a local attacker pre-plants a symlink at the guessable path and the fetch follows it, overwriting the target (`torch.hub`/mirror-helper class) — cross-ref `insecure_temp_file.md`.
 - **Cache / WSDL poisoning** — a predictable URL-keyed cache (HTTP cache, cookie jar, SOAP/WSDL store) writes the attacker body **before** validation; a later read serves or parses it.
-- **Zip-slip → RCE** — a fetched archive with `../` members extracted without containment (`extractall`/`unpack_archive`/`unzipper.Parse` → `path.join(dir, entry)` with no check) overwrites application code; an update/install flow then re-runs it.
+- **Zip-slip → RCE** — a fetched archive with `../` members extracted without containment (`tarfile.extractall` with the default filter, `shutil.unpack_archive` of a tar, a manual `path.join(dir, entry)` loop, or `unzipper.Parse`) overwrites application code; an update/install flow then re-runs it. (Python `zipfile.ZipFile.extractall`/`.extract` is **not** this sink — it sanitizes member names on supported CPython versions; see `path_traversal_lfi_rfi.md`.)
 - **Deserialization → RCE** — a cached body is later unpickled/unmarshalled (e.g. a SOAP client **configured with a pickle file-cache** that writes the parsed WSDL to a predictable temp and `pickle.load`s it on the next call) — cross-ref `insecure_deserialization.md`.
 - **Cross-protocol write gadget** — a redirect into `ftp`/`gopher`/`dict`, or a `file://` `PUT`, turns the fetch into a write to another service.
 

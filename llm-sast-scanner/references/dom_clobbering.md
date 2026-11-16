@@ -1,6 +1,6 @@
 ---
 name: dom_clobbering
-version: "0.1"
+version: "0.2"
 description: DOM clobbering — attacker HTML with id/name attributes shadowing JS globals and built-in APIs, enabling logic bypass and XSS gadget chains
 ---
 
@@ -121,9 +121,15 @@ if (config.isAdmin) { showAdminPanel(); }
 // VULN — DOM element is truthy; nested name resolves on element
 const api = window.api || { baseUrl: '/api/v1' };
 
-// SAFE — reject DOM nodes before use
+// STILL VULN — rejects a single Element, but a duplicate-id HTMLCollection, a form-control
+// RadioNodeList, or a named srcdoc <iframe> WindowProxy is not an Element and passes
 const raw = window.api;
 const api = (raw && typeof raw === 'object' && !(raw instanceof Element))
+  ? raw
+  : { baseUrl: '/api/v1' };
+
+// SAFE — accept only a plain object (better: skip the global, parse trusted JSON into a local)
+const api = (raw && Object.getPrototypeOf(raw) === Object.prototype)
   ? raw
   : { baseUrl: '/api/v1' };
 ```
@@ -173,7 +179,7 @@ el.setAttribute(attrName, value);
 - Avoid storing security state on `window`/`document`; keep secrets and flags in closure/module scope
 
 **Type validation before use**
-- Reject DOM nodes: `typeof x === 'object' && x !== null && !(x instanceof Element)`
+- Reject DOM nodes: `typeof x === 'object' && x !== null && !(x instanceof Element)` — **insufficient alone**: a duplicate `id` clobbers the global to an `HTMLCollection` (form controls give a `RadioNodeList`), and a named `<iframe>` to its `WindowProxy` (a `srcdoc` child with the requested `id` resolves through it) — none is an `Element`, so the guard passes, yet `x.<name>` resolves to an attacker element that stringifies to its `href`/`src` at a sink. A type **denylist** is fragile; instead **don't read config from a global / named property at all** — parse trusted JSON into a local — or require a positive plain-object check (`Object.getPrototypeOf(x) === Object.prototype`) before use.
 - Validate functions: `typeof document.getElementById === 'function'` immediately before invocation
 - Prefer `Object.prototype.hasOwnProperty.call(obj, key)` on plain config objects deserialized from JSON (not globals)
 
@@ -198,7 +204,7 @@ element.innerHTML = policy.createHTML(userHtml);
 ```
 
 **Runtime detection (defense-in-depth)**
-- Periodically assert critical globals are not `Element` instances: `if (window.config instanceof Element) { /* alert */ }`
+- Periodically assert critical globals are plain objects: `if (window.config && Object.getPrototypeOf(window.config) !== Object.prototype) { /* alert */ }` — an `instanceof Element` assertion misses `HTMLCollection` / `RadioNodeList` / `WindowProxy` clobbers
 
 ## Common False Alarms
 

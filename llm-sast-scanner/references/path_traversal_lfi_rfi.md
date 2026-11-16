@@ -1,6 +1,6 @@
 ---
 name: path_traversal_lfi_rfi
-version: "0.7"
+version: "0.8"
 description: Path traversal and file inclusion testing for local/remote file access and code execution — including name-only validators that miss a tainted base path, media-variant loaders that read files without a classic path parameter, and paths the application's own decode, unescape or separator substitution rebuilds after the traversal check
 ---
 
@@ -97,7 +97,7 @@ Flag file operations where the path argument is dynamic (variable, not a fully h
 - **C#**: `File.ReadAllText(`, `File.ReadAllBytes(`, `new FileStream(`, `Path.Combine(`
 - **Perl**: **2-arg `open(FH, $path)`** (the dangerous form — also a command-injection sink: a leading/trailing `\|` in the path makes Perl run it as a command, see `rce.md`), `File::Slurp` `read_file($path)`, `Path::Tiny->new($path)->slurp`. **SAFE**: 3-arg `open(my $fh, '<', $path)` + canonicalize/contain
 - **Path construction joins**: `os.path.join(BASE, var)`, `path.join(__dirname, var)`, `Paths.get(base).resolve(var)`, string concat `` `${base}/${var}` ``
-- **Archive extraction**: `zipfile.ZipFile.extractall`, `tarfile.extractall`, `ZipEntry.getName()` as output path (incl. streaming `ZipInputStream.getNextEntry()` and `net.lingala.zip4j` `ZipFile.extractAll`/`FileHeader.getFileName`), Node `adm-zip`/`node-tar`/`unzipper` extract calls. More per-language sinks: **Ruby** — `Gem::Package::TarReader` iterating entries then `File.open`/`File.join`/`File.expand_path` on `entry.full_name`, and **rubyzip** `Zip::File`/`Zip::InputStream` (note: `Entry#extract(dest)` **skips** its own `name_safe?` check when a destination argument is passed). **PHP** — `ZipArchive::extractTo(...)` / `PharData::extractTo(...)` (no per-entry `../` guard). **Swift** — ZIPFoundation `unzipItem`/manual `FileManager` write from `entry.path`. **Python manual extraction** (bypasses the `extractall` filter): `shutil.copyfileobj(zf.open(name), open(os.path.join(dest, name), 'wb'))` and `tar.extractfile(m)` written by `member.name` — and note `extractall` itself only became safe with `filter='data'` on Python ≥3.12, so pre-3.12 or `filter='fully_trusted'` is still VULN
+- **Archive extraction**: `zipfile.ZipFile.extractall`, `tarfile.extractall`, `ZipEntry.getName()` as output path (incl. streaming `ZipInputStream.getNextEntry()` and `net.lingala.zip4j` `ZipFile.extractAll`/`FileHeader.getFileName`), Node `adm-zip`/`node-tar`/`unzipper` extract calls. More per-language sinks: **Ruby** — `Gem::Package::TarReader` iterating entries then `File.open`/`File.join`/`File.expand_path` on `entry.full_name`, and **rubyzip** `Zip::File`/`Zip::InputStream` (note: `Entry#extract(dest)` **skips** its own `name_safe?` check when a destination argument is passed). **PHP** — `ZipArchive::extractTo(...)` / `PharData::extractTo(...)` (no per-entry `../` guard). **Swift** — ZIPFoundation `unzipItem`/manual `FileManager` write from `entry.path`. **Python manual extraction** (bypasses the `extractall` filter): `shutil.copyfileobj(zf.open(name), open(os.path.join(dest, name), 'wb'))` and `tar.extractfile(m)` written by `member.name` — and note this `filter='data'` safety is **`tarfile.extractall`** only (unsafe default through Py3.13; `filter='data'` ≥3.12, becomes the default in 3.14). **`zipfile.ZipFile.extractall`/`.extract` has no `filter` and sanitizes member names on supported CPython versions**, so plain zip `extractall` is not zip-slip — only a manual zip loop that builds a path from the name is
 - **Java guard nuance**: `Paths.get(base).resolve(var).normalize().startsWith(base)` is only sound when `base` was canonicalized first (`toRealPath()`); comparing against a non-real base lets a symlink or prefix sibling (`/safe-evil`) defeat the `startsWith` check.
 
 Skip: fully hardcoded paths, config/env-only paths with no user component, fixed-root static middleware (e.g. `express.static('public')`).
@@ -232,26 +232,32 @@ app.get('/resources/:name', (req, res) => {
 - Impact: overwrite config/templates or drop webshells into served directories
 - **False SAFE — post-extraction gates**: a `manifest.json` / UUID / top-level allowlist / `copytree` import filter / recursive promotion / post-extract scan that runs **after** `extractall` / per-entry write has already materialized attacker paths does **not** suppress. Containment must run **per entry before** extract/write. Later gates cannot un-write peer overwrites or symlink drops.
 - **In-root peer overwrite still counts**: do **not** require the write to escape the overall app/import/datastore root. Overwriting trusted config, peer-object directories, shared roots, or imported subtrees **inside** that root via `../sibling/` (or symlink + later copy) is still arbitrary file impact.
+- **NOT zip-slip — `zipfile.ZipFile.extractall()` / `.extract()`**: Python's stdlib strips each member's leading `/`, drive/UNC prefix, and `.`/`..` components, and writes symlink members as plain files, so plain `zf.extractall(dest)` cannot escape `dest` on any supported CPython version. Do **not** flag it as traversal (a zip **bomb** / size-DoS is a separate class). The zip-slip risk is a **manual** per-entry loop that builds a path from the name, or **`tarfile.extractall`** (unsafe default through 3.13; safe with `filter='data'`).
 
 ```python
-# VULNERABLE — entry names used as output paths without validation
+# VULNERABLE — manual per-entry extract: entry name used as an output path, no validation
 with zipfile.ZipFile(user_zip) as zf:
-    zf.extractall('/var/www/uploads')
+    for name in zf.namelist():
+        with open(os.path.join(dest, name), 'wb') as out:   # a "../" member escapes dest
+            out.write(zf.read(name))
+
+# VULNERABLE — tarfile.extractall, default filter (follows ../, symlinks, absolute paths)
+with tarfile.open(user_tar) as tf:
+    tf.extractall(dest)
 
 # VULNERABLE — extract first, then manifest/UUID gate (too late)
-with zipfile.ZipFile(user_zip) as zf:
-    zf.extractall(dest)          # paths already on disk
+with tarfile.open(user_tar) as tf:
+    tf.extractall(dest)          # paths already on disk
 if not (dest / "manifest.json").is_file():
     shutil.rmtree(dest)          # does not undo ../peer overwrites
 
-# SECURE — validate each entry before extract
-base = os.path.realpath('/var/www/uploads')
+# NOT zip-slip — stdlib zipfile sanitizes member names (drops /, drive, . and ..)
 with zipfile.ZipFile(user_zip) as zf:
-    for member in zf.namelist():
-        target = os.path.realpath(os.path.join(base, member))
-        if not target.startswith(base + os.sep):
-            raise ValueError(f"ZipSlip detected: {member}")
-    zf.extractall(base)
+    zf.extractall(dest)          # cannot escape dest; symlink members written as plain files
+
+# SECURE (tarfile) — use the data filter, or validate each member before extract
+with tarfile.open(user_tar) as tf:
+    tf.extractall(dest, filter='data')
 ```
 
 ## Analysis Workflow
