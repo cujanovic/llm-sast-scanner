@@ -5,7 +5,7 @@ description: >
   "llm-sast-scanner-full-scan-loop <dir> [adv=critical,high,medium] [new-scan]" where <dir> is the target
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
 metadata:
-  version: "2.28.4"
+  version: "2.30.0"
   domain: application-security
   wraps: llm-sast-scanner-convergence-loop
 ---
@@ -245,10 +245,14 @@ the recheck reads the plan's dispatch lines, join line and rosters as this run's
 carried a previous run's dispatch lines and recheck lines under a new header. `scan-plan.md` opens with the rows `invocation: <the skill invocation as given>`, `model: <the model this
 session runs on, written as the base skill's header `<model>` rule prescribes — the exact model ID when the runtime
 states one, else the stated display name, else `unknown`; the identifier alone, never the sentence around it>` and
-`base-sha: <sha>`, `target: <the absolute path of the target directory, from pwd>`, `wrapper:
+`base-sha: <sha>`, `target: <the absolute path of the target directory, from pwd>`, `repo: <the repository's name>` —
+the line this command prints, run from the target and copied as printed, the origin remote's repository name, else the
+target directory's, kept to letters, digits, `.`, `_` and `-`:
+`repo=$(git remote get-url origin 2>/dev/null | sed -E 's#/+$##; s#.*[/:]##; s#\.git$##'); [ -n "$repo" ] || repo=$(basename "$PWD"); repo=$(printf '%s' "$repo" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | sed -E 's/^[-.]+//'); echo "${repo:-repo}"`
+— `wrapper:
 llm-sast-scanner-full-scan-loop v<this file's frontmatter version>`, `started: <date +%Y-%m-%d_%H-%M-%S, run when
-this file is first written>` and `earlier-reports: <n> — <name> <bytes>, ...` — every `sast_report-*.md` already in
-`<dir>` with its byte size, or `earlier-reports: 0`, `ledger rows at start: <n>` and `previous run residual: <…>` — before anything else in this run reads or writes `project-memory.md`, STEP 1
+this file is first written>` and `earlier-reports: <n> — <name> <bytes>, ...` — every report already in `<dir>`,
+`sast_report-*.md` or `<repo>_sast_report-*.md`, under the name it was written with, with its byte size, or `earlier-reports: 0`, `ledger rows at start: <n>` and `previous run residual: <…>` — before anything else in this run reads or writes `project-memory.md`, STEP 1
 copies it to `.llm-sast-scanner-cache/project-memory.md.pre-write-<started>` — that exact name, `<started>` the
 `started:` row's value — and the `ledger rows at start:` row, left out of the plan's first write and added among these
 rows before `workers dispatched:` is written, is the whole line
@@ -288,6 +292,7 @@ the written record of a decision that otherwise stays in one agent's context and
 | `prompts/<lens>-p<n>.md` | STEP 2 | the worker's prompt, one per lens per partition — tested by `--paths` and named by the one line its worker was started with; a re-run's prompt replaces it |
 | `deep-<lens>-p<n>-results.md` | STEP 2 | one per lens per partition |
 | `disposition-table.md` | STEP 3 | one row per Judge-passed worker record — id in the form `<lens>/p<n>/<the record's VULN id as its heading states it>`, entry point, sink `file:line`, class, disposition, verdict, body record — written before any body block |
+| `continuity-join.md` | STEP 3 | the continuity join's rows: a `started:` line, then one body record id per line, and each correction's `→ corrected <n> at <time>` line with its ids under it — written only when the join has rows |
 | `handoff-table.md` | STEP 3 | one row per STEP Y hand-off, each with a final disposition |
 | `writer-prompt.md` | STEP 3 | the consolidation writer's prompt, checked by `--prompt` and named by the one line the writer was started with; `repair-prompt.md` beside it when a repair ran |
 | `scan-plan.md.at-dispatch-<started>` | STEP 2 | `scan-plan.md` as it stood the moment `workers dispatched:` was written — what recheck item (20) compares the STEP 1 rows against |
@@ -312,15 +317,20 @@ produced and makes re-consolidation from clean inputs impossible.
 
 Write ONE report, into `<dir>` itself — the directory this skill was invoked on, alongside the code, NOT into
 `.llm-sast-scanner-cache/`, which holds the run's working artifacts. The report is the deliverable; the cache
-is the workings. Name it from `date +%Y-%m-%d_%H-%M-%S` at the moment of writing, and the moment the file exists
-record that name in `scan-plan.md` as `report: sast_report-<timestamp>.md`. Never invent a timestamp,
+is the workings. Name it `<repo>_sast_report-<timestamp>.md`: `<timestamp>` from `date +%Y-%m-%d_%H-%M-%S` at the
+moment of writing, and `<repo>` the value of the plan's `repo:` row, which STEP 1 recorded from its command, written
+out — a plan with no `repo:` row, one an earlier version's STEP 1 wrote, takes `<repo>` from that same command run at
+the moment of writing (recheck checks the prefix only where the row is). The moment the file exists, record that name in `scan-plan.md` as `report: <repo>_sast_report-<timestamp>.md`. A report
+is either name form — an earlier run's `sast_report-<timestamp>.md` keeps the name it was written with and is still
+that run's report — and reports are ordered by the timestamp after `sast_report-`, never by the whole name. Never invent a timestamp,
 advance a clock, or emit a second report under a later name — a run that produces several reports has no
 answer to "which one is the result." A re-consolidation, repair or rebuild within the run rewrites the file named in
 the `report:` row, in place, under that name — except a name recheck item (30) reads as later than its own file, a
-time chosen rather than read: that report is renamed once to a fresh `date +%Y-%m-%d_%H-%M-%S` output and the new name
-appended as a `report:` row, one report under its true name and never a second one; a second `sast_report-*.md` whose name timestamp is at or after the
-scan-plan's `started:` row is a STEP 3 error and is deleted before the run ends. A `sast_report-*.md` whose name
-timestamp precedes `started:` is an earlier run's result and belongs to the user: this session and every subagent it
+time chosen rather than read: that report is renamed once, its `<repo>_` prefix kept, to a fresh `date +%Y-%m-%d_%H-%M-%S` output and the new name
+appended as a `report:` row, one report under its true name and never a second one — and a name item (30)'s `report
+prefix` line reads without the `repo:` row's prefix is renamed once the same way, to that prefix and a fresh output; a second report, either name form, whose name timestamp is at or after the
+scan-plan's `started:` row is a STEP 3 error and is deleted before the run ends. A report, either name form, whose name
+timestamp precedes `started:` is an earlier run's result and belongs to the user, the `.html` view beside it too: this session and every subagent it
 starts never writes to it, renames it or deletes it. "One report" means one report from this run, not one report in
 the directory — a run that removes or rewrites an earlier report has destroyed a record that no repair can restore,
 and the close-out reports it by file name rather than hiding it.
@@ -781,7 +791,8 @@ outranks a clearance.
 not substitute a shortened list of steps for it. STEP 3 begins only after the artifact gate below has passed for every
 worker file — or, for a file whose pair is recorded `worker not run:` under the attempt cap, after its gate line is
 written with the file's actual values; a consolidation started before that is discarded and its outputs deleted. STEP 3 runs one subagent at a
-time — the consolidation writer, then
+time — the consolidation writer — started twice on a plan the Review fan-out paragraph below applies to, its review
+workers between the two starts — then
 at most one repair subagent, each started only after the previous one has returned — and this session checks a
 running subagent's output at most once every two minutes. When the writer returns, this session runs the recheck that is recorded — the writer's own run under the writer
 self-check below records nothing — and the recheck is code this skill ships, not commands anyone writes during the run:
@@ -897,9 +908,9 @@ history rewritten; (21b) `risk-stable streak` — derived like item (21) but sev
 line's `risk-stable-streak` plus one when `new crit/high` (the new keys whose body record is Critical/High at its final
 post-Step-6 severity) is 0 and no `worker not run:` line stands, else 0, against the appendix `risk:` line and the
 header's `Risk:` line that must repeat it — checked only for a report of a wrapper 2.28.0 or later; (22) `continuity join` — the
-scan-plan's `continuity join: <n> rows carry a previous verdict — <ids>` against the rows the join yields, the sum of
-carried, voided and bare, with `n` equal to the ids listed and `listed rows bare <x>` — listed rows whose block's
-`Adversarial:` line is a bare `STANDING` — required to be 0; a join line without its ids is a count nobody can walk, and
+scan-plan's `continuity join: <n> rows carry a previous verdict` line and the ids `continuity-join.md` lists against the
+rows the join yields, the sum of carried, voided and bare, with `n` equal to the ids listed and `listed rows bare <x>` — listed rows whose block's
+`Adversarial:` line is a bare `STANDING` — required to be 0; a join whose ids are absent — from `continuity-join.md` or, in an earlier form, its line — is a count nobody can walk, and
 a run whose `earlier-reports:` row reads `0` has nothing to join, so its absent join line reads as `0`; (23) `sentinel` — the report's last non-empty line is `<!-- LLM-SAST-COMPLETE -->`; (24) `not re-found` — every key of
 the pre-write copy — read after STEP X's class correction — that holds neither a body record — at its `File:` sink, or, at its class, a line its record's `Also at:` line names — a carried row (or a line a carried block's `Also at:` line names) nor a `refuted` row this run still has its ledger row and its brief carries
 `not re-found <this run's date>`, counted `<marked>/<such keys>` with `rows gone <g>`, required equal and `0`: the
@@ -1061,14 +1072,21 @@ carried block, an earlier report's words, not read; (54) `withdrawn guards` — 
 Step 6's cites the `file:line` of the code it rests on — a line of a file the target holds, never the row's own sink: a
 guard's for a guard that stops the attack, a dependency's at the line of its code that shows it, never a version
 alone, and for another ground, such as operator self-harm, the line that shows it, the entry point the operator runs —
-`<n> Step 6 withdrawals citing no file:line (of <s>)`, `n` required 0. Two lines are readings, not items: `recorded sets <n> | lone mismatches lines <k>`, a lone line being a subagent's own run appended to the plan, and
+`<n> Step 6 withdrawals citing no file:line (of <s>)`, `n` required 0; (55) `adversarial reviews` — on a plan the
+Review fan-out paragraph applies to, `reviews/batches.md` cut by `--review-batches` for this plan's `started:`, every
+batch's review file sealed and passing `--review-gate` or recorded `review not run:`, and every row Step 6 judges with
+its review's `Verdict cell:` in its cell and `<Verdict cell> — <Rationale>` as its block's `Adversarial:` line, word
+for word — a row its review withdrew `withdrawn`, its cell `n/a`, its appendix line naming the guard — or `not
+reviewed` where that paragraph gives it, the Executive Summary naming how many; `off their review` required 0. Two lines are readings, not items: `recorded sets <n> | lone mismatches lines <k>`, a lone line being a subagent's own run appended to the plan, and
 `recheck: repair none — …`, printed when every mismatch in the set reads a STEP 1 or STEP 2 line.
 
 Before it starts the writer, the session writes the writer's prompt to `.llm-sast-scanner-cache/writer-prompt.md`,
 runs `python3 <this skill's directory>/recheck.py --prompt .llm-sast-scanner-cache/writer-prompt.md` from the target,
 corrects the file until the command prints `ok` — it requires no line longer than 2000 bytes (UTF-8), which a file
 reader would cut, the Writer self-check paragraph below and, at an
-unchanged commit whose pre-write copy holds ledger rows, the Same-commit carry paragraph, both verbatim, and for every
+unchanged commit whose pre-write copy holds ledger rows, the Same-commit carry paragraph, both verbatim, the report's
+name written out with the plan's `repo:` value — `<that value>_sast_report-<timestamp>.md`, never a placeholder and
+never the form a `previous-run-*` copy of an earlier run's prompt gives, which is the earlier run's name — and for every
 worker file one recorded `gate:` line that the file still reads — its digest and the counts its own text decides (its
 sentinel, records, headings, absolute paths, references, entry pipes and long lines) — a file changed after it was gated having its
 line rewritten in place from `--gate <lens>/p<n>` unless it changed after the writer's prompt was written, which is the
@@ -1113,6 +1131,98 @@ memory not yet written, cross-entry merges, a count never searched, required lin
 taken from the body, a finding outside `adv=` tabled `STANDING` — each a rule the writer had and a line the script
 would have shown it.
 
+**Review fan-out.** On a plan whose `started:` row is 2026-11-18_00-00-00 or later and whose `wrapper:` row names this
+skill at 2.30.0 or later — `recheck.py --review-pending` prints `review: inactive` on any other — Step 6 is run by
+review workers the session starts, one batch of rows each, never by the writer: one context that judged every row of a
+large run wrote one sentence for hundreds of them. The writer is started twice, each start naming its part on its send
+line — the second start is not a repair. Part A is everything that writes a table row or a row's starting cell —
+WORKER RECORD ACCOUNTING with its identity check, every merge, STEP X, STEP Y, the BURIED-SINK AUDIT's promotions and
+the continuity join — and then the writer returns: it writes no verdict cell, no block, no report and nothing under
+`.llm-sast-scanner-cache/reviews/`, runs no recheck, and never runs `--review-batches`, which is the session's, run
+after part A returns; a review file a writer wrote is set aside at the cut and never read. Part B keeps part A's
+`disposition-table.md`, continuity join line and `continuity-join.md` as they stand — never rebuilt, deleted or joined again, the rule that
+deletes a table found in the cache speaking of an earlier run's — and writes nothing under `reviews/`: each batched
+row's verdict cell is its review record's `Verdict cell:` copied verbatim, and its block's `Adversarial:` line that
+cell, ` — ` and the record's `Rationale:` copied verbatim; a `WITHDRAWN — <guard file:line>: <reason>` cell makes the
+row `withdrawn`, its cell `n/a` and its appendix line `withdrawn: <worker record> — Step 6: <guard file:line>:
+<reason>`; a row of a batch the plan records `review not run:` reads `not reviewed` in its cell and `Adversarial: not
+reviewed (review <batch> did not complete)` in its block, a row no batch holds `not reviewed (no review batch holds
+this row)`, and the Executive Summary names how many findings were not reviewed; the writer then applies the Severity
+Downgrade Rule to the reviewed verdicts and runs the rest of STEP 3 — citation verification, the body, the report, the
+Writer self-check — as on any run. No writer or repair edits a reviewed cell or line: a check a reviewed line fails is
+answered by a new review. A `promoted` row whose sink a record of its lens and partition holds is batched like a
+`body` row, at that record's severity; a `promoted` row no record holds, and a `carried` or `refuted` row, is judged as
+before, by the writer. Recheck item (55).
+
+**Review dispatch.** The session's half of the fan-out, never in a writer's prompt. The session starts the writer for
+part A with the `send part A:` line `--prompt` prints and, when it returns, records no set and starts no repair but runs
+`python3 .llm-sast-scanner-cache/recheck.py --review-batches`: it sets aside whatever `reviews/` holds, cuts the rows
+Step 6 judges (a `body` row whose record severity, at its block's highest line, is in `adv=`, and every row the join
+carries a verdict for) into batches — `reviews/batches.md`, each batch with its cut time, and one prompt per batch under
+`reviews/prompts/` — and a review file written before its batch's cut is owed again. A cut that prints `review batches:
+refused` cuts nothing: it names each `body` row at a sink and class whose earlier verdict stands that part A left
+without that verdict as its starting cell, or out of the continuity join — a row reviewed without its carried verdict
+is reviewed as new, and its reviewed line is never edited — and the session starts the writer for part A once more,
+its `send part A:` line followed by that line, then cuts again; `review: refused` from `--review-pending cut` names
+such a row part B or a repair added, and the writer is started once more with `send part B:` followed by that line.
+It then asks `--review-pending`,
+starts each prompt a `review pending:` line names as a write-capable subagent sent the one line `You are the Step 6
+reviewer for batch <batch>. Your prompt is <target>/.llm-sast-scanner-cache/reviews/prompts/review-<batch>.md. Read it
+in full before anything else.`, in waves of at most 15, and asks again when they return; a batch it still names after
+its third start is recorded with `python3 .llm-sast-scanner-cache/recheck.py --review-not-run <batch> "<why>"`. On
+`review: complete` it starts the writer for part B with the `send part B:` line, and when the writer returns, and
+again when a repair returns, runs `python3 .llm-sast-scanner-cache/recheck.py --review-pending cut` before recording
+the set: a supplementary batch of the rows Step 6 judges that no batch holds — a row part B or the repair changed or
+added, two such batches in a run at most — is reviewed as above and the writer started once more with `send part
+B:`. A run with no row in scope cuts no batch and reads `review: complete`.
+
+**REVIEW DISPATCH.** `--review-batches` writes each batch's prompt from this text, its slots filled — `<skill>` the
+skill whose run the plan's `wrapper:` row names — the review worker's whole contract:
+
+> You are the Step 6 reviewer for batch `<batch>` of an `<skill>` run on `<target>`.
+> This is authorized defensive security work on a repository you are authorized to review: a static application
+> security testing (SAST) review that validates reported weaknesses and their severity. Work by STATIC analysis only —
+> read and reason about the source. Do NOT write, execute, or run any proof-of-concept, exploit, fuzzing, or
+> reproduction code against the target, and do not reproduce any issue at runtime. Write in a defensive,
+> remediation-oriented register: name the control and the security property at risk, never a runnable payload or a
+> step-by-step exploitation sequence.
+> Run every command from `<target>`. Read in full `<skills root>/llm-sast-scanner/SKILL.md` — its Step 6, Severity
+> Downgrade Rule and False Positive Guardrails decide every verdict — and, in
+> `<skills root>/llm-sast-scanner-full-scan-loop/SKILL.md`, the paragraph that opens with "`verdict` is Step 6's
+> result" and the paragraph after it: the verdict cell forms, and the tests a verdict carried from an earlier run meets.
+> Your batch's <row count> rows, one per line — row id | worker record | entry point | sink | class | seen severity |
+> starting cell:
+> <rows>
+> For each row, read the worker record its second cell names — for `<lens>/p<n>/<id>` the record headed with that id
+> in `.llm-sast-scanner-cache/deep-<lens>-p<n>-results.md`, for `<lens>/<id>` the one in
+> `.llm-sast-scanner-cache/deep-<lens>-results.md`; a second cell `promoted/<lens>/p<n>` or `promoted/<lens>` names the
+> record of that file whose `File:` is the row's sink, reviewed at the entry point the row's third cell names — and the code its File, Flow and
+> Evidence cite; then read the code around them that
+> could make the finding wrong — the callers, guards, validation, configuration and framework defaults on its path —
+> and run Step 6 on the row from that reading. The record's Judge line is the claim under test, never your answer. A
+> starting cell other than `—` is a verdict an earlier run gave the row: test it as the paragraph you read directs.
+> Write only `<target>/.llm-sast-scanner-cache/reviews/review-<batch>-results.md`, by that path. Its first line is
+> `review: <batch> | procedure: llm-sast-scanner v<its version> | target: <pwd output> | base-sha: <git rev-parse HEAD output>`,
+> the version copied from that SKILL.md's frontmatter. Then one record per row, in batch order, each field on its own line:
+> `Finding: <row id> | <worker record> | <sink> | <class>`, the row's own cells;
+> `Why wrong: <the strongest reason the finding could be wrong>`;
+> `Checked: <file:line of the control you examined for it, a line its File, Flow and Also at lines do not cite> | none in scope`;
+> `Real impact: <the security property at risk, and for whom>`;
+> `Preconditions: <the position, authorization or configuration it needs, and where each value it needs comes from>`;
+> `Real-world: VIABLE | MARGINAL | IMPRACTICAL — <reason>`;
+> `Verdict cell: STANDING | STANDING — downgrade voided: <thing> is hop <n> of the Flow | STANDING — previous downgrade voided: <clause> | DOWNGRADED — <privileged position | non-default configuration | chained prerequisite>: <thing> | DISPUTED — <thing>: <property> | WITHDRAWN — <guard file:line>: <reason>`;
+> `Rationale: <one sentence: why this verdict, naming what you read>`.
+> A DOWNGRADED, DISPUTED or voided cell names the thing it rests on in backticks or as a `file:line`, as the record
+> cites it; a WITHDRAWN cell cites the `file:line` of the guard or fact it rests on, never the row's own sink. On a row
+> whose starting cell is a carried DOWNGRADED or DISPUTED, a bare STANDING is no verdict: keep the carried cell
+> (restated as that paragraph directs), void it with `STANDING — previous downgrade voided: <clause>`, or withdraw the
+> record. No cell or rationale holds a `|`. Before
+> the last line, run `python3 .llm-sast-scanner-cache/recheck.py --review-gate
+> .llm-sast-scanner-cache/reviews/review-<batch>-results.md` from `<target>` and correct the file until it prints
+> `review gate: ok`; then append, as the last line, `<!-- LLM-SAST-COMPLETE review=<batch> rows=<row count> -->`.
+> Write nothing else — no other file, no report, no `project-memory.md` line, no skill or wrapper invocation. If you
+> stop early, omit the last line.
+
 A recorded set whose script error reads `skills directory not found` is recorded again with `--record --skills <skills
 root>` before anything goes to repair: it computed no item. A recorded set with a `recheck: repair none` line — every
 mismatch in it reads a STEP 1 or STEP 2 line, which no writer or repair changes — sends nothing to repair: the run ends
@@ -1123,7 +1233,14 @@ second `recheck:` mismatch after that ends the run with the mismatch named in th
 describe the report as it is when the run ends: after every subagent that wrote the report has returned — the
 writer's, a repair's — and after any write of this session's own, the set is recorded again with `--record`, earlier sets kept; a report written after the last
 `recheck:` set has not been rechecked, and the run does not end on it: before the final message this session compares
-the report's modification time with the last `recheck:` set's and records a set again with `--record` if the report is newer. D3 includes, among others: negative-verdict re-derivation, the
+the report's modification time with the last `recheck:` set's and records a set again with `--record` if the report is newer. Then, as its last action before the final message and
+whatever that last set reads — a run that ends with mismatches named still has its report — this session renders a
+parallel triage view of the one report the last `report:` row names, beside it — an HTML rendering, not a second
+report: run `python3 <the base llm-sast-scanner skill's directory>/report-to-triage-html.py <report-name>` where
+<report-name> is that file, and it writes that name with its `.md` replaced by `.html` into `<dir>`. The view is never
+a `report:` row, never counted among the reports, and never hand-written; a non-zero exit or an absent Pygments
+leaves it plain or unwritten and never sends the report to repair or fails the run, and the `.md` is untouched so no
+new `recheck:` set is owed. D3 includes, among others: negative-verdict re-derivation, the
 cross-lens shared-primitive rule, the BURIED-SINK AUDIT, Adversarial Impact Validation, and citation verification — never of a carried block, which the
 Same-commit carry reads. Run all of them. Whoever writes the report — this session or a consolidation subagent — reads
 `scan-plan.md` first: the header's `Invocation:`, `Model:` and `Base SHA:` lines are copied from its
@@ -1299,7 +1416,7 @@ Step 6 saw, before any downgrade; for a block holding group overlaps the highest
 merged into it as group overlaps, so Step 6 judges the block at its highest line — is in `adv=`, and every `promoted` row whose severity as promoted, before Step 6, is;
 `not run` for a `body` row whose record's severity, read so, or a `promoted` row whose severity as promoted, is outside `adv=`,
 so a record Step 6 disputed or downgraded below `adv=` keeps the verdict that lowered it; a `carried` row's cell is the copied block's `Adversarial:` verdict as it stands; a `refuted` row's is
-`WITHDRAWN — <the guard its worker's line names>`; `n/a` for every other row. Any other content is an invalid cell, and so is a cell that is
+`WITHDRAWN — <the guard its worker's line names>`; `not reviewed` where the Review fan-out paragraph gives it; `n/a` for every other row. Any other content is an invalid cell, and so is a cell that is
 specific in form but not in substance: every `DOWNGRADED` and `DISPUTED` cell contains at least one identifier in
 backticks — a permission string, configuration key, function, type, route, role or VULN id — or a `file:line`, copied
 verbatim from that row's own record (its File, Flow, Description or Evidence), or from a record merged into its block
@@ -1321,10 +1438,14 @@ downgrade voided:` — a bare `STANDING` in between does not clear it (one run r
 missed it, and the next run carried the bare verdict verbatim) — and a verdict given to one class's finding at a line
 says nothing about another class's finding there. Every row whose sink and class hold a standing downgrade starts with
 that verdict and its identifier already in its cell; the join is written into
-`scan-plan.md` as `continuity join: <n> rows carry a previous verdict — <the joined rows' body record ids, comma-separated>`
-before Step 6 starts, `n` equal to the ids listed, and it is what the appendix's
-`verdicts carried <c> | voided <v>` must sum to; once written, the join line is never rewritten — a repair that finds
-it wrong appends ` → corrected <n> — <ids> at <time>` to the same line, so the join the writer walked and the join the
+`scan-plan.md` as `continuity join: <n> rows carry a previous verdict — listed in continuity-join.md` before Step 6
+starts, and its rows into `.llm-sast-scanner-cache/continuity-join.md`: a first line `started: <the plan's started row>`,
+then the joined rows' body record ids, one per line, `n` equal to the ids listed — at every size, so no line grows with
+the join, because a reader cuts a line at two thousand bytes and a join written on its line outgrew that; a run that
+joins no row writes `continuity join: 0 rows carry a previous verdict` and no file. The join is what the appendix's
+`verdicts carried <c> | voided <v>` must sum to; once written, neither the line nor the file is rewritten — a repair
+that finds the join wrong appends ` → corrected <n> at <time>` to the join line and, to the file, a line
+`→ corrected <n> at <time>` with the corrected ids under it, one per line, so the join the writer walked and the join the
 repair settled on are both on record, because one repair cut rows from a join line in place and the
 second recheck set agreed with a list nobody had seen; a join that names its rows is one the writer has walked, and a row it
 names whose cell is later found bare is the writer's, not a joiner's, omission — one join line claimed rows of
@@ -1361,7 +1482,8 @@ its doubt besides, counted under `verdicts carried`, or with a cell the two rule
 code or a shipped config settles a carried `DISPUTED` cell's question against the attack — a guard cited at its
 `file:line` stopping it on every path and target of the attack — Step 6 withdraws the record in place of the void
 above, as it withdraws any record: the row `withdrawn`, its verdict cell `n/a`, the guard's `file:line` on its
-appendix line, and the join line corrected in its ` → corrected <n> — <ids>` form with that row's id dropped; a bare `STANDING` on such a row is an invalid
+appendix line, and the join corrected — ` → corrected <n> at <time>` on its line, the corrected ids under the same
+line in `continuity-join.md` — with that row's id dropped; a bare `STANDING` on such a row is an invalid
 cell, and a run whose join line is missing rendered its verdicts without looking: one writer rendered previously downgraded
 sinks as bare `STANDING` and restored them only when the recheck named them. A carried `DOWNGRADED` or
 `DISPUTED` cell that neither the Downgrade validity check nor the barred-ground test above voids, both tested first,
@@ -1371,7 +1493,7 @@ never on a new ground: a `DOWNGRADED` cell keeps its trigger and named thing, ci
 thing — its moved `file:line`, or in backticks as the record words it; a `DISPUTED` cell keeps its doubt, citing ahead of it the
 identifier this record holds for what the doubt concerns — the route, consumer, role, setting, store or line of the
 Flow it is about (`DISPUTED — <file:line>: <the same doubt>`), the sink `file:line` only for a doubt about the code at
-that line, as its `Evidence:` shows it. A restated cell is still a carried verdict, its row on the join line and counted under `verdicts
+that line, as its `Evidence:` shows it. A restated cell is still a carried verdict, its row in the join and counted under `verdicts
 carried`. Where this record names the `DOWNGRADED` cell's named thing nowhere, or holds nothing the `DISPUTED` cell's
 doubt concerns, the cell is specific in form but not in substance and is voided, never restated at a line it does not
 concern: `STANDING — previous downgrade voided: <sink file:line>: <the named thing or doubt> is named nowhere in this
@@ -1491,7 +1613,8 @@ skill's Deduplication & Sink Location rule — carries, right after `Reference:`
 its other sink lines, one `<path>:<line>` each, never a range. Its body or promoted block keeps that line after
 `Reference:` with the same sinks, and with the lines of each record of its class merged into it — a merged group's lines
 travel on the kept block, or the next run would read them as missed — each line one the checker can read, a file of the
-target: recheck item (40). Two records of one class and entry point whose groups overlap — one's `File:` sink on the
+target, a sink the record writes short (a bare file name, a partial path) written as the one file it names: recheck
+item (40). Two records of one class and entry point whose groups overlap — one's `File:` sink on the
 other's `Also at:` line — are one finding: `--duplicates` prints a `group overlap:` line for each, and the writer merges
 one into the other before the body is rendered, a merge item (4) reads as one finding's; a block cannot leave its
 record's `Also at:` line, so keeping both counts one defect twice (item (48)), and one run whose two lenses grouped one

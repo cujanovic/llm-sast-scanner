@@ -38,6 +38,45 @@ CMD = "python3 .llm-sast-scanner-cache/recheck.py"
 LINE_LIMIT = 2000
 FENCE_RX = re.compile(r"^\s*(?:```|~~~)")  # a fence line as `unfenced()` reads one, at any indentation
 
+# A report's name: `sast_report-<date +%Y-%m-%d_%H-%M-%S>.md`, opened by the repository's name and `_` when STEP 3
+# names it (`<repo>_sast_report-…`). Both forms are reports — an earlier run's report keeps the name it was written
+# under — so every read of a report name, a row's or a file's, goes through these, and reports are ordered by the
+# timestamp after `sast_report-`, never by the whole name: a prefix sorts a newer report before an older one.
+REPORT_TOKEN = r"(?:[A-Za-z0-9._-]+_)?sast_report-\S+\.md"
+# a dispatch copy taken the moment `workers dispatched:` is written lands within seconds of wave 1's `started` time;
+# a copy rebuilt later from the plan lands minutes after it
+DISPATCH_COPY_SLACK = 60
+REPORT_FILE_RX = re.compile(r"^(?:sast_report-.*|[A-Za-z0-9._-]+_sast_report-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.md$")  # a prefixed name only with its timestamp
+REPORT_STAMP_RX = re.compile(r"sast_report-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})")
+
+
+def report_key(name: str) -> tuple[str, str]:
+    """A report name's place oldest to newest: its timestamp, then the name."""
+    m = REPORT_STAMP_RX.search(name or "")
+    return (m.group(1) if m else "", name or "")
+
+
+def report_files(target: Path) -> list[Path]:
+    """The target's reports, either name form, oldest to newest."""
+    return sorted((q for q in target.glob("*sast_report-*.md") if REPORT_FILE_RX.match(q.name)), key=lambda q: report_key(q.name))
+
+
+def plan_repo(plan: str) -> str | None:
+    """The repository name STEP 1 recorded as the plan's `repo:` row (its last ` → corrected` value), or None for a
+    plan without the row — a run of an earlier version, whose report keeps the name form it was written with."""
+    # read on its own line: `row()`'s `\s*` crosses a newline, so an empty row would read the next row's text
+    m = re.search(r"^repo:[ \t]*(.*)$", plan, re.M)
+    if m is None:
+        return None
+    fixes = re.findall(r"→ corrected (.+?)(?:\s+at\s+\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})?\s*(?=→|$)", m.group(1))
+    return (fixes[-1] if fixes else m.group(1)).replace("`", "").strip()
+
+
+# a `repo:` value as the STEP 1 command prints one: never empty, never a note beside the name
+REPO_VALUE_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+REPO_FIX = ("append ` → corrected <the line the STEP 1 command prints>` to the plan's `repo:` row — the command's "
+            "output alone, the repository's name in letters, digits, `.`, `_` and `-`")
+
 
 def long_lines(text: str) -> list[tuple[int, int]]:
     """The lines of a prompt longer than LINE_LIMIT bytes (UTF-8), as (line number, bytes)."""
@@ -63,6 +102,44 @@ VOIDED_RX = re.compile(r"STANDING — previous downgrade voided: [^—]*(`[^`]+`
 LEDGER_RX = re.compile(r"^([a-z][a-z0-9_]*) \| ([^|]+:[0-9]+(?:-[0-9]+)?) \|(.*)$")
 ENTRY_LINE_RX = re.compile(r"^\|?\s*`?[^|`\s]+:\d+`?\s*\|")  # an entry line opens with its file:line, table pipe allowed
 RECORD_RX = re.compile(r"^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] (VULN-[A-Za-z0-9-]*\d)", re.I)
+CL_SEV_RX = re.compile(r"\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Za-z]*)\]", re.I)
+CL_ID_RX = re.compile(r"`?\b(?!(?:CWE|CVE|GHSA)-)([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+)\b`?")
+
+
+def cl_records(text: str) -> list:
+    """A convergence-loop lens file's Judge-passed records as (severity, id, block). Its lenses head a record in more
+    than one form — `[HIGH] VULN-001 — <class> [CONFIRMED]`, `### INJ-001 — <class> [CONFIRMED]`, `### [High] <class> —
+    `SSRF-1` [CONFIRMED]` — so a record starts at a markdown heading, or a line opening with a bracketed severity, that
+    ends in `[CONFIRMED]` or `[LIKELY]` and holds an id (a CWE, CVE or GHSA id is none); its severity is the heading's
+    bracket, else its `Severity:` line; it runs to the next such line or the next `#`/`##` section. Fenced code is skipped."""
+    out, cur, fence = [], None, False
+    for l in text.splitlines():
+        if l.lstrip().startswith("```"):
+            fence = not fence
+        s = l.strip()
+        head = (not fence and (re.match(r"^#{1,6}\s", s) or CL_SEV_RX.match(s)) and re.search(r"\[(?:CONFIRMED|LIKELY)\]\s*$", s, re.I)
+                and CL_ID_RX.search(re.sub(r"\[(?:CONFIRMED|LIKELY)\]\s*$", "", s)))
+        if head:
+            if cur:
+                out.append(cur)
+            sv = CL_SEV_RX.search(s)
+            cur = [sv.group(1) if sv else None, CL_ID_RX.search(re.sub(r"\[(?:CONFIRMED|LIKELY)\]\s*$", "", s)).group(1), [l]]
+            continue
+        if cur and not fence and re.match(r"^#{1,2}\s", s):
+            out.append(cur); cur = None
+            continue
+        if cur:
+            cur[2].append(l)
+    if cur:
+        out.append(cur)
+    res = []
+    for sv, id_, ls in out:
+        b = "\n".join(ls)
+        if not sv:
+            m = re.search(r"(?mi)^\**\s*Severity\s*:\**\s*\**\s*(critical|high|medium|low|info\w*)", b)
+            sv = m.group(1) if m else None
+        res.append((sv, id_, b))
+    return res
 ANY_RECORD_RX = re.compile(r"^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\] (VULN-[A-Za-z0-9-]*\d)", re.I)
 CONFIG_PHRASES = re.compile(
     r"disabled by default|enabled by default|default configuration|environment-gated|"
@@ -2415,6 +2492,14 @@ def template_spans(skills: Path) -> dict[str, str]:
     b = sk.find("\n\n", a)
     if a >= 0 and b > a:
         spans["same-commit carry"] = sk[a:b]
+    a = sk.find("**Review fan-out.**")
+    b = sk.find("\n\n", a)
+    if a >= 0 and b > a:
+        spans["review fan-out"] = sk[a:b]
+    a = sk.find("**Review dispatch.**")
+    b = sk.find("\n\n", a)
+    if a >= 0 and b > a:
+        spans["review dispatch"] = sk[a:b]
     return spans
 
 
@@ -2781,6 +2866,19 @@ def prompt_lines(path: Path, skills: Path, cache: Path | None = None) -> tuple[b
         if same_commit(copy_sha, base_) and has_rows:
             if "same-commit carry" not in spans or not _span_rx(spans["same-commit carry"], skills).search(flat):
                 missing.append("the Same-commit carry paragraph verbatim (unchanged commit, ledger rows to carry)")
+        # the report's name: a plan whose STEP 1 recorded the repository's name names the report with it, written out —
+        # the writer writes the name its prompt gives, and a prompt built from an earlier run's gives the earlier form
+        repo_ = plan_repo(plan_)
+        if repo_ is not None and not REPO_VALUE_RX.match(repo_):
+            missing.append(f"a `repo:` row holding the repository's name alone — it reads `{repo_}`: {REPO_FIX}")
+        elif repo_ is not None and f"{repo_}_sast_report-" not in text and f"{repo_}_sast_report-" not in flat:
+            missing.append(f"the report's name written out as `{repo_}_sast_report-<date +%Y-%m-%d_%H-%M-%S>.md` — the plan's `repo:` "
+                           "row is its prefix; never a placeholder, and never the name form of an earlier run's prompt")
+        # a plan the Review fan-out applies to: its writer runs Step 6 from the reviews, as that paragraph says
+        if review_active(plan_) and ("review fan-out" not in spans or not _span_rx(spans["review fan-out"], skills).search(flat)):
+            missing.append("the Review fan-out paragraph verbatim (the plan's Step 6 runs from its review workers)")
+        if review_active(plan_) and "review dispatch" in spans and _flat(spans["review dispatch"])[:120] and _flat(spans["review dispatch"])[:120] in flat:
+            missing.append("a prompt without the Review dispatch paragraph — the session's half, never the writer's")
     if "<skills root>" in flat:
         missing.append("<skills root> filled in")
     long_w = long_lines(text)
@@ -2870,8 +2968,717 @@ def prompt_lines(path: Path, skills: Path, cache: Path | None = None) -> tuple[b
     if not missing:
         # the writer or repair is started with this one line, as the workers are, never with its prompt re-typed
         tgt_ = cache.parent if cache is not None else path.resolve().parent.parent
-        out_.append(f"send: Your prompt is {path.resolve()}. Read it in full before anything else; if that path cannot be read, read {path.name} in the directory of {tgt_} whose name begins .llm-sast instead. If neither path can be read, stop: write nothing and reply \"prompt file not found\". Otherwise follow the file; it is your whole task.")
+        send_ = f"Your prompt is {path.resolve()}. Read it in full before anything else; if that path cannot be read, read {path.name} in the directory of {tgt_} whose name begins .llm-sast instead. If neither path can be read, stop: write nothing and reply \"prompt file not found\". Otherwise follow the file; it is your whole task."
+        out_.append(f"send: {send_}")
+        if cache is not None and review_active(read(cache / "scan-plan.md")):
+            out_.append(f"send part A: {send_} This start is STEP 3 part A of the Review fan-out paragraph: write part A's outputs and return — no verdict cell, no block, no report, nothing under .llm-sast-scanner-cache/reviews/.")
+            out_.append(f"send part B: {send_} This start is STEP 3 part B of the Review fan-out paragraph: the review files are written; take every batched row's verdict from its review, write the body and the report, and run the Writer self-check.")
     return not missing, out_
+
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Step 6 review fan-out. STEP 3 part A cuts the rows Step 6 judges into batches; a review worker per batch reads each
+# row's record and code and writes one review record; part B copies each review's verdict cell and rationale into the
+# table and the block. Every function here reads the plan, the table and the worker files itself, so a mode that runs
+# them (`--review-batches`, `--review-pending`, `--review-gate`, `--review-not-run`) and item (55) read them alike.
+# A plan started before REVIEWS_FROM, or written by an earlier full-scan-loop, has no reviews: nothing here applies.
+REVIEWS_FROM = "2026-11-18_00-00-00"
+REVIEW_BATCH = 25
+REVIEW_FIELDS = ("Why wrong", "Checked", "Real impact", "Preconditions", "Real-world", "Verdict cell", "Rationale")
+REVIEW_SEV = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+REVIEW_HEAD = "row id | worker record | entry point | sink | class | seen severity | starting cell"
+
+
+def rv_sev(tok: str | None) -> str:
+    t = (tok or "").upper()
+    return "INFO" if t.startswith("INFO") else t
+
+
+CL_REVIEWS_FROM = (1, 20, 0)  # the convergence-loop version whose parallel mode runs Step 6 as this fan-out
+
+
+def review_mode(plan: str) -> str | None:
+    """Which run the fan-out applies to, read off the plan's `wrapper:` row alone: `full` for full-scan-loop 2.30.0 or
+    later, `cl` for convergence-loop's parallel mode at CL_REVIEWS_FROM or later — each started at or after REVIEWS_FROM;
+    None for any other plan. Records, the template's skill and the check a finished run gets all follow it."""
+    st = re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", row(plan, "started:") or "")
+    if not st or st.group(0) < REVIEWS_FROM:
+        return None
+    wr = row(plan, "wrapper:") or ""
+    w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", wr)
+    if w and tuple(int(x) for x in w.groups()) >= (2, 30, 0):
+        return "full"
+    w = re.search(r"llm-sast-scanner-convergence-loop v(\d+)\.(\d+)\.(\d+)", wr)
+    if w and tuple(int(x) for x in w.groups()) >= CL_REVIEWS_FROM:
+        return "cl"
+    return None
+
+
+def review_active(plan: str) -> bool:
+    """A plan the fan-out applies to (review_mode)."""
+    return review_mode(plan) is not None
+
+
+def review_adv(plan: str) -> set:
+    """`adv=` as item (38) reads it: the `adv:` row, else the invocation's, else the default."""
+    inv = re.search(r"\badv=([A-Za-z,]+)", row(plan, "invocation:") or "")
+    txt = re.sub(r"[`*]", "", row(plan, "adv:") or "").strip() or (inv.group(1) if inv else "critical,high,medium")
+    words = re.findall(r"\b(critical|high|medium|low|info\w*)\b", txt, re.I)
+    return set() if (re.match(r"^(none|off|skipped?)\b", txt, re.I) or not words) else {rv_sev(w) for w in words}
+
+
+JOIN_FILE = "continuity-join.md"
+JOIN_ID_RX = r"VULN-[A-Za-z0-9-]*\d"
+
+
+def join_read(plan: str, cache: Path | None) -> dict:
+    """The continuity join as the run settled on it, read one way for the cut, item (22) and item (38). The plan holds one
+    `continuity join: <n> rows carry a previous verdict` line; its ids are either inline after ` — ` (an earlier form, a
+    repair's ` → corrected <n> — <ids> at <time>` appended) or, where the line reads `— listed in continuity-join.md`, in
+    that cache file: a `started: <the plan's started row>` line, then one body record id per line, then for each repair a
+    `→ corrected <n> at <time>` line and the corrected list under it, one id per line, the line in the plan carrying the
+    same ` → corrected <n> at <time>`. The last list holds. Returns count, ids, corrected, form, lines, problems."""
+    out = {"count": None, "ids": [], "corrected": False, "form": None, "problems": [],
+           "lines": len(re.findall(r"^continuity join: ", plan, re.M))}
+    m = re.search(r"^continuity join: (\d+) rows carry a previous verdict(?: — (.*))?$", plan, re.M)
+    if not m:
+        return out
+    out["count"], tail = int(m.group(1)), m.group(2) or ""
+    if re.match(r"listed in `?" + re.escape(JOIN_FILE) + r"`?", tail):
+        out["form"] = "file"
+        heads_plan = re.findall(r"→ corrected (\d+) at (\S+)", tail)
+        f = cache / JOIN_FILE if cache is not None else None
+        if f is None or not f.is_file():
+            out["problems"].append(f"the join line names `{JOIN_FILE}`, which is absent")
+            return out
+        lines = [l.strip() for l in read(f).splitlines() if l.strip()]
+        st = (row(plan, "started:") or "").strip()
+        if not lines or not lines[0].startswith("started:") or lines[0][len("started:"):].strip() != st:
+            out["problems"].append(f"`{JOIN_FILE}` opens `started: {st}` — this plan's started row; a file that does not was another run's")
+        blocks, heads = [[]], []
+        for l in lines[1:]:
+            h = re.match(r"^→ corrected (\d+) at (\S+)$", l)
+            if h:
+                heads.append((h.group(1), h.group(2))); blocks.append([])
+            elif re.fullmatch(JOIN_ID_RX, l):
+                blocks[-1].append(l)
+            else:
+                out["problems"].append(f"`{JOIN_FILE}` line `{l[:40]}` is neither one body record id nor a `→ corrected <n> at <time>` line")
+        if heads != heads_plan:
+            out["problems"].append(f"the join line's ` → corrected <n> at <time>` entries ({len(heads_plan)}) are not `{JOIN_FILE}`'s `→ corrected` lines ({len(heads)})")
+        for (n_, at_), b_ in zip(heads, blocks[1:]):
+            if int(n_) != len(b_):
+                out["problems"].append(f"`{JOIN_FILE}`'s `→ corrected {n_} at {at_}` lists {len(b_)} ids")
+        out["ids"], out["corrected"] = blocks[-1], bool(heads)
+        if heads:
+            out["count"] = int(heads[-1][0])
+    else:
+        fixes = re.findall(r"→ corrected (\d+) — (.*?)(?= at \S+|$)", tail)
+        if fixes:  # a repair appended a correction: the corrected count and list are what the run settled on
+            out["count"], out["corrected"] = int(fixes[-1][0]), True
+        out["ids"] = re.findall(JOIN_ID_RX, (fixes[-1][1] if fixes else tail).split("→ corrected")[0])
+        out["form"] = "inline" if out["ids"] or fixes else None
+        if out["ids"] and review_active(plan):
+            out["problems"].append(f"on this plan the joined ids are written one per line in `.llm-sast-scanner-cache/{JOIN_FILE}`, "
+                                   f"the line reading `continuity join: <n> rows carry a previous verdict — listed in {JOIN_FILE}`")
+    return out
+
+
+def review_join_ids(plan: str, cache: Path | None = None) -> set:
+    """The body record ids the continuity join carries a verdict for — the corrected list where a repair wrote one."""
+    return {x.upper() for x in join_read(plan, cache)["ids"]}
+
+
+def review_table(cache: Path) -> list:
+    """The disposition table's rows, read as main() reads them: seven cells, a disposition among the known words."""
+    out = []
+    words = {"body", "merged", "withdrawn", "unverifiable", "promoted", "carried", "refuted"}
+    for line in read(cache / "disposition-table.md").splitlines():
+        s = line.strip()
+        if "|" not in s or re.match(r"^\|?\s*(worker record|-{2,}|:?-+:?)\s*\|", s, re.I):
+            continue
+        raw = [c.strip() for c in s.strip("|").split(" | ")]
+        cells = [strip_cell(c) for c in raw]
+        if len(cells) == 7 and cells[4].lower() in words:
+            cells[5] = raw[5]  # the verdict cell as written: a carried cell ends in a backticked identifier strip_cell would cut
+            out.append(cells)
+    return out
+
+
+_RV_RECS: dict = {}
+
+
+def review_records(cache: Path) -> dict:
+    """`<lens>/p<n>/<id>` (upper) -> [(severity, first `File:` sink path, line, record text)] for every worker record,
+    read once per set of worker files (their names and modification times)."""
+    cl = review_mode(read(cache / "scan-plan.md")) == "cl"
+    key = (str(cache), cl, tuple((p.name, p.stat().st_mtime_ns) for p in sorted(cache.glob("deep-*-results.md"))))
+    if key in _RV_RECS:
+        return _RV_RECS[key]
+    out: dict = {}
+    _RV_RECS.clear(); _RV_RECS[key] = out
+    for p in sorted(cache.glob("deep-*-results.md")):
+        # full-scan-loop: `deep-<lens>-p<n>-results.md`, records `<lens>/p<n>/<id>`; convergence-loop's parallel mode:
+        # `deep-<lens>-results.md`, records `<lens>/<id>`, an id as its lens heads it (`VULN-001`, `PI-VULN-001`)
+        m_f = re.match(r"deep-([a-z][a-z-]*?)-results\.md$", p.name) if cl else re.match(r"deep-([a-z][a-z-]*)-(p\d+)-results\.md$", p.name)
+        if not m_f or (cl and re.search(r"-p\d+$", m_f.group(1))):
+            continue
+        found = cl_records(read(p)) if cl else [
+            (h.group(1), h.group(2), b) for b in re.split(r"\n(?=(?:#+ )?\[(?i:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\] VULN-)", read(p))
+            for h in [RECORD_RX.match(b)] if h]
+        for sev_, id_, b in found:
+            f = re.search(r"(?m)^\**Files?:\**\s*`?([^\s`|,;]+?):(\d+)", b)
+            k_ = f"{m_f.group(1)}/{id_}" if cl else f"{m_f.group(1)}/{m_f.group(2)}/{id_}"
+            out.setdefault(k_.upper(), []).append(
+                (rv_sev(sev_) if sev_ else None, canon(rel(f.group(1))) if f else None, int(f.group(2)) if f else None, b))
+    return out
+
+
+def review_sink(cell: str) -> tuple:
+    m = re.search(r"([^\s|:,;()`]+):(\d+)", re.sub(r"[`*]", "", cell or ""))
+    return (canon(rel(m.group(1))), int(m.group(2))) if m else (None, None)
+
+
+def review_record_of(c: list, recs: dict):
+    """The worker record a row stands for: under a repeated id, the one at the row's own sink; for a promoted row
+    (`promoted/<lens>/p<n>`), the record of that lens and partition whose `File:` sink is the row's — none for a
+    promotion from a clearance, which no record holds."""
+    w_ = re.sub(r"[`*]", "", c[0]).strip().upper()
+    m_p = re.match(r"^PROMOTED/([A-Z-]+)(?:/(P\d+))?$", w_)  # `promoted/<lens>/p<n>`, or `promoted/<lens>` in convergence-loop
+    if m_p:
+        p_, n_ = review_sink(c[2])
+        pre = f"{m_p.group(1)}/{m_p.group(2)}/" if m_p.group(2) else f"{m_p.group(1)}/"
+        at = [r for k_, rs_ in recs.items() if k_.startswith(pre) and (m_p.group(2) or k_.count("/") == 1) for r in rs_ if r[1] == p_ and r[2] == n_]
+        return max(at, key=lambda r: REVIEW_SEV.get(r[0], -1)) if at else None
+    rs = recs.get(w_) or []
+    if len(rs) > 1:
+        p_, n_ = review_sink(c[2])
+        at = [r for r in rs if r[1] == p_ and r[2] == n_]
+        rs = at or rs
+    return rs[0] if rs else None
+
+
+def review_scope(plan: str, rows: list, recs: dict, cache: Path | None = None) -> list:
+    """The rows Step 6 judges, in table order, as (row, seen severity): a `body` row whose record severity — raised to
+    the highest record of its class merged into its block — is in adv=, and a `body` row the continuity join carries a
+    verdict for, whatever adv= covers; a `promoted` row a worker record holds is judged as a `body` row is. Carried and
+    refuted rows are not reviewed."""
+    adv, join = review_adv(plan), review_join_ids(plan, cache)
+    out = []
+    for c in rows:
+        if c[4].lower() not in ("body", "promoted"):
+            continue
+        r = review_record_of(c, recs)
+        sev = r[0] if r else None
+        for m_ in rows:
+            if m_[4].lower() == "merged" and m_[6].upper() == c[6].upper() and m_[3] == c[3]:
+                rm = review_record_of(m_, recs)
+                if rm and REVIEW_SEV.get(rm[0], -1) > REVIEW_SEV.get(sev or "", -1):
+                    sev = rm[0]
+        if sev and (sev in adv or c[6].upper() in join):
+            out.append((c, sev))
+    return out
+
+
+def review_identity(worker: str, sink: str, cls: str, sev: str, entry: str = "") -> tuple:
+    p_, n_ = review_sink(sink)
+    w_ = re.sub(r"[`*]", "", worker).strip().upper()
+    # a promoted row — one record's finding at another entry point — is told apart by that entry point
+    e_ = " ".join(re.sub(r"[`*]", "", entry).split()) if w_.startswith("PROMOTED/") else ""
+    return (w_, p_, n_, cls.strip(), rv_sev(sev), e_)
+
+
+def review_started(plan: str) -> str:
+    st = re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", row(plan, "started:") or "")
+    return st.group(0) if st else ""
+
+
+def review_batches_read(cache: Path, plan: str) -> tuple:
+    """batches.md -> (batch ids in order, {batch id: [line cells]}) where a line is the seven cells of REVIEW_HEAD; a
+    file another run's plan cut (its `started:` line not this plan's) holds no batch of this run."""
+    order, by = [], {}
+    text = read(cache / "reviews" / "batches.md")
+    if (row(text, "started:") or "").strip() != review_started(plan):
+        return order, by
+    for l in text.splitlines():
+        m = re.match(r"^([rs]\d+)\.(\d+) \| ", l)
+        if not m:
+            continue
+        cells = [x.strip() for x in l.split(" | ")]
+        if len(cells) != 7:
+            continue
+        if m.group(1) not in by:
+            order.append(m.group(1)); by[m.group(1)] = []
+        by[m.group(1)].append(cells)
+    return order, by
+
+
+def review_template(skills: Path) -> str:
+    """The REVIEW DISPATCH template: the blockquote under its label in full-scan-loop's SKILL.md, `> ` removed."""
+    t = read(skills / "llm-sast-scanner-full-scan-loop" / "SKILL.md")
+    i = t.find("**REVIEW DISPATCH.**")
+    if i < 0:
+        return ""
+    lines, started = [], False
+    for l in t[i:].splitlines()[1:]:
+        if l.startswith(">"):
+            started = True; lines.append(l[2:] if l.startswith("> ") else l[1:])
+        elif started:
+            break
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def review_prompt_text(tpl: str, target: Path, skills: Path, bid: str, lines: list, skill: str = "llm-sast-scanner-full-scan-loop") -> str:
+    rows_txt = "\n".join(" | ".join(c) for c in lines)
+    return (tpl.replace("<target>", str(target)).replace("<skills root>", str(skills)).replace("<batch>", bid).replace("<skill>", skill)
+               .replace("<row count>", str(len(lines))).replace("<rows>", rows_txt))
+
+
+def review_standing(target: Path, plan: str) -> dict:
+    """(sink, class) -> `DOWNGRADED` | `DISPUTED`: the earlier verdicts that stand, read from the reports the plan's
+    `earlier-reports:` row lists as item (14) reads them — a sink's verdict stands from the report that gave it until a
+    later report's block at that sink and class opens `STANDING — previous downgrade voided:`."""
+    names = {n for n, _ in re.findall(r"(" + REPORT_TOKEN + r")\s+(\d+)", row(plan, "earlier-reports:") or "")}
+    out: dict = {}
+    for q in sorted((q for q in report_files(target) if q.name in names), key=lambda q: report_key(q.name)):
+        down, voids = {}, set()
+        for sb in re.split(r"\n(?=(?:#+ )?\[(?i:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] VULN-)", read(q).split("\n## Appendix", 1)[0]):
+            f_ = file_of(sb) if RECORD_RX.match(sb) else None
+            if not f_:
+                continue
+            m_ = re.search(r"references/([a-z0-9_]+)\.md", sb); k_ = (f_, m_.group(1) if m_ else ""); a_ = adversarial(sb) or ""
+            if a_.startswith(("DOWNGRADED", "DISPUTED")):
+                down[k_] = a_.split(" ", 1)[0]
+            elif a_.startswith("STANDING — previous downgrade voided:"):
+                voids.add(k_)
+        for k_ in voids - set(down):
+            out.pop(k_, None)
+        out.update(down)
+    return out
+
+
+def review_missed_carries(target: Path, cache: Path, plan: str, rows: list) -> list:
+    """The `body` and `promoted` rows among `rows` at a sink and class whose earlier verdict stands, whose cell does not start with a
+    carried `DOWNGRADED` or `DISPUTED` verdict. A review run on such a row judges it as new, and once reviewed its line is
+    never edited: the carried verdict goes into its starting cell, and its id into the continuity join (the cut shows a
+    row's cell as its starting cell only for a joined row), before the cut, or nothing can carry it."""
+    sd = review_standing(target, plan)
+    join = review_join_ids(plan, cache) if sd else set()
+    out = []
+    for c in rows if sd else []:
+        k_ = (canon(rel(re.sub(r"[`*]", "", c[2]).strip())), re.sub(r"[`*]", "", c[3]).strip())
+        cell = " ".join(re.sub(r"[`*]", "", c[5]).split())
+        if c[4].lower() not in ("body", "promoted") or k_ not in sd:  # the join covers both
+            continue
+        if not cell.startswith(("DOWNGRADED", "DISPUTED")):
+            out.append(f"`{re.sub(r'[`*]', '', c[0]).strip()}` at {k_[0]} ({k_[1]}) starts `{cell[:24]}` where an earlier report's {sd[k_]} stands")
+        elif c[6].upper() not in join:
+            out.append(f"`{re.sub(r'[`*]', '', c[0]).strip()}` ({c[6]}) carries its {sd[k_]} but the continuity join does not list it")
+    return out
+
+
+def review_write_batches(target: Path, cache: Path, plan: str, skills: Path, extra: list | None = None) -> tuple:
+    """Cut the in-scope rows into batches — by lens, in table order, REVIEW_BATCH a batch — and write batches.md and one
+    prompt file per batch. With `extra`, append one supplementary batch `s<k>` of those rows instead. Returns (lines)."""
+    rd = cache / "reviews"; pd = rd / "prompts"
+    tpl = review_template(skills)
+    miss = review_missed_carries(target, cache, plan, [c for c, _ in extra] if extra is not None else review_table(cache))
+    if miss:  # before anything is set aside or written: the session gives part A (or the repair) this line and cuts again
+        return [f"review batches: refused — {len(miss)} body row(s) at a sink and class whose earlier verdict stands start "
+                f"without it; each starts with that carried verdict in its cell, and the continuity join lists it: "
+                + "; ".join(miss[:4]) + (" …" if len(miss) > 4 else "") + " — nothing cut"], 2
+    if extra is None and rd.is_dir():
+        # the session cuts once, after part A returns: whatever reviews/ holds then — another run's batches, or review
+        # files a writer wrote — is set aside, kept and never read
+        old = (row(read(rd / "batches.md"), "started:") or "").strip()
+        tag = old if old and old != review_started(plan) else "set-aside"
+        dest, k = cache / f"reviews.prev-{tag}", 2
+        while dest.exists():
+            dest, k = cache / f"reviews.prev-{tag}-{k}", k + 1
+        rd.rename(dest)
+    if not tpl:
+        return ["review batches: error — no REVIEW DISPATCH template in full-scan-loop's SKILL.md; nothing written"], 2
+    order, by = ([], {}) if extra is None else review_batches_read(cache, plan)
+    if extra is None:
+        scope = review_scope(plan, review_table(cache), review_records(cache), cache)
+        lens_order, groups = [], {}
+        for c, sev in scope:
+            parts = re.sub(r"[`*]", "", c[0]).split("/")
+            lens = parts[1] if parts[0].lower() == "promoted" and len(parts) > 1 else parts[0]  # a promotion sits with its lens
+            if lens not in groups:
+                lens_order.append(lens); groups[lens] = []
+            groups[lens].append((c, sev))
+        cut = [g[i:i + REVIEW_BATCH] for lens in lens_order for g in [groups[lens]] for i in range(0, len(g), REVIEW_BATCH)]
+        ids = [f"r{k}" for k in range(1, len(cut) + 1)]
+    else:
+        n_s = sum(1 for b in order if b.startswith("s")) + 1
+        cut, ids = [extra], [f"s{n_s}"]
+    pd.mkdir(parents=True, exist_ok=True)
+    join = review_join_ids(plan, cache)
+    new_lines = []
+    import time as _t
+    cut_at = f"{_t.time():.3f}"
+    for bid, rows_ in zip(ids, cut):
+        lines = []
+        for i, (c, sev) in enumerate(rows_, 1):
+            start = c[5] if c[6].upper() in join else "—"
+            lines.append([f"{bid}.{i}", c[0], c[1], c[2], c[3], sev, start])
+        by[bid] = lines; new_lines += lines
+        (pd / f"review-{bid}.md").write_text(review_prompt_text(tpl, target, skills, bid, lines, review_skill(plan)))
+    head = ("# Step 6 review batches, cut by recheck.py: one line per row Step 6 judges — " + REVIEW_HEAD + "\n"
+            + f"started: {review_started(plan)}\n")
+    body = read(rd / "batches.md") if extra is not None else head
+    body = body + "".join(f"cut: {bid} {cut_at}\n" for bid in ids) + "".join(" | ".join(l) + "\n" for l in new_lines)
+    (rd / "batches.md").write_text(body)
+    n_rows = sum(len(v) for v in by.values())
+    return [f"review batches: {len(by)} batches, {n_rows} rows | " + ", ".join(f"{b} {len(by[b])}" for b in by)], 0
+
+
+def review_results(cache: Path, bid: str) -> Path:
+    return cache / "reviews" / f"review-{bid}-results.md"
+
+
+def review_parse(text: str) -> tuple:
+    """A review file -> (first line, [record dicts], sentinel line or None). A record starts at `Finding: `."""
+    lines = text.splitlines()
+    head = lines[0] if lines else ""
+    sent = next((l for l in reversed(lines) if l.strip()), None)
+    sent = sent if sent and sent.startswith("<!-- LLM-SAST-COMPLETE review=") else None
+    recs, cur = [], None
+    for l in lines[1:]:
+        if l.startswith("Finding: "):
+            cur = {"Finding": l[len("Finding: "):].strip()}; recs.append(cur); continue
+        m = re.match(r"^(" + "|".join(re.escape(f) for f in REVIEW_FIELDS) + r"):\s*(.*)$", l)
+        if cur is not None and m:
+            cur.setdefault(m.group(1), m.group(2).strip())
+    return head, recs, sent
+
+
+def review_cited(rec_text: str) -> set:
+    """The (path, line) pairs a worker record's `File:`, `Flow:` and `Also at:` lines cite."""
+    out = set()
+    for l in rec_text.splitlines():
+        if re.match(r"^\**(Files?|Flow|Also at)\**\s*:", l):
+            for p_, n_ in re.findall(r"([A-Za-z0-9_./@()\[\]-]+\.[A-Za-z0-9]+|[A-Za-z0-9_-]*file):(\d+)", re.sub(r"[`*]", "", l)):
+                out.add((canon(rel(p_)), int(n_)))
+    return out
+
+
+def review_target_line(target: Path, spec: str) -> tuple | None:
+    """`path:line` -> (path, line) when the target holds that file and that line, else None."""
+    m = re.search(r"([^\s`'\"()|,;]+):(\d+)", spec or "")
+    if not m:
+        return None
+    p_ = canon(rel(re.sub(r"^(?:\./)+", "", m.group(1))))
+    f = target / p_
+    if not p_ or os.path.isabs(p_) or p_.startswith("..") or not f.is_file():
+        return None
+    data = read(f)
+    n = data.count("\n") + (1 if data and not data.endswith("\n") else 0)
+    return (p_, int(m.group(2))) if 0 < int(m.group(2)) <= n else None
+
+
+def review_gate(target: Path, cache: Path, plan: str, skills: Path, path: Path) -> tuple:
+    """Every check a review file meets before its sentinel is written, and the ones its lines meet later in the report:
+    -> (ok, [fail reasons])."""
+    fails = []
+    m_n = re.match(r"^review-([rs]\d+)-results\.md$", path.name)
+    order, by = review_batches_read(cache, plan)
+    if not m_n or m_n.group(1) not in by or path.resolve().parent != (cache / "reviews").resolve():
+        return False, [f"`{path.name}` is no review file of a batch `reviews/batches.md` holds — write `.llm-sast-scanner-cache/reviews/review-<batch>-results.md`"]
+    bid, lines = m_n.group(1), by[m_n.group(1)]
+    text = read(path)
+    cut_t = review_cut_times(cache, plan).get(bid)
+    if cut_t is None:
+        fails.append(f"`reviews/batches.md` holds no `cut: {bid} <time>` line — the session cuts with `--review-batches`")
+    elif path.is_file() and path.stat().st_mtime < cut_t:
+        fails.append(f"the file was written before batch `{bid}` was cut — a review is the review worker's, written after the session's cut")
+    head, recs, sent = review_parse(text)
+    base_v = (re.search(r'(?m)^\s*version:\s*"?([0-9.]+)', read(skills / "llm-sast-scanner" / "SKILL.md")) or [None, None])[1]
+    hm = re.match(r"^review: (\S+) \| procedure: llm-sast-scanner v([0-9.]+) \| target: (.+?) \| base-sha: ([0-9a-f]{7,40})$", head)
+    if not hm:
+        fails.append("first line is not `review: <batch> | procedure: llm-sast-scanner v<version> | target: <pwd> | base-sha: <git rev-parse HEAD>`")
+    else:
+        if hm.group(1) != bid:
+            fails.append(f"first line names batch `{hm.group(1)}`, the file is batch `{bid}`'s")
+        if base_v and hm.group(2) != base_v:
+            fails.append(f"first line names llm-sast-scanner v{hm.group(2)}, the installed skill is v{base_v}")
+        if (row(plan, "target:") or "").strip() and hm.group(3).strip() != (row(plan, "target:") or "").strip():
+            fails.append("first line's target differs from the plan's `target:` row")
+        sha = (row(plan, "base-sha:") or "").strip()
+        if sha and not (sha.startswith(hm.group(4)) or hm.group(4).startswith(sha)):
+            fails.append("first line's base-sha differs from the plan's `base-sha:` row")
+    recs_by = {}
+    for r in recs:
+        rid = r["Finding"].split(" | ")[0].strip()
+        if rid in recs_by:
+            fails.append(f"`{rid}` has two review records")
+        recs_by[rid] = r
+    want = {l[0]: l for l in lines}
+    miss = [i for i in want if i not in recs_by]
+    extra = [i for i in recs_by if i not in want]
+    if miss:
+        fails.append(f"no review record for {', '.join(miss[:5])}{' …' if len(miss) > 5 else ''}")
+    if extra:
+        fails.append(f"records for rows batch `{bid}` does not hold: {', '.join(extra[:5])}")
+    recs_all = review_records(cache)
+    for rid, l in want.items():
+        r = recs_by.get(rid)
+        if not r:
+            continue
+        f_parts = [x.strip() for x in r["Finding"].split(" | ")]
+        if len(f_parts) != 4 or review_identity(f_parts[1], f_parts[2], f_parts[3], l[5], l[2]) != review_identity(l[1], l[3], l[4], l[5], l[2]):
+            fails.append(f"`{rid}`: `Finding:` line reads `{r['Finding'][:80]}`, its batch line names `{l[1]} | {l[3]} | {l[4]}`")
+        absent = [f for f in REVIEW_FIELDS if not r.get(f)]
+        if absent:
+            fails.append(f"`{rid}`: no {', '.join(absent)} line"); continue
+        cell, why = r["Verdict cell"], r["Rationale"]
+        rec = review_record_of([l[1], l[2], l[3], l[4], "body", "", ""], recs_all)
+        own = review_sink(l[3])
+        ok_form = (cell == "STANDING"
+                   or re.match(r"^STANDING — downgrade voided: .+ is hop \d+ of the Flow$", cell) is not None
+                   or (cell.startswith("STANDING — previous downgrade voided: ") and VOIDED_RX.search(cell) is not None)
+                   or (re.match(r"^DOWNGRADED — (privileged position|non-default configuration|chained prerequisite): \S", cell) is not None and VERDICT_RX.search(cell) is not None)
+                   or (re.match(r"^DISPUTED — \S", cell) is not None and VERDICT_RX.search(cell) is not None)
+                   or cell.startswith("WITHDRAWN — "))
+        if not ok_form:
+            fails.append(f"`{rid}`: `Verdict cell:` `{cell[:60]}` is none of the forms (STANDING; STANDING — downgrade voided: <thing> is hop <n> of the Flow; STANDING — previous downgrade voided: <clause naming a `identifier` or file:line>; DOWNGRADED — <trigger>: <thing>; DISPUTED — <thing>: <property>; WITHDRAWN — <guard file:line>: <reason>)")
+        if re.match(r"^(DOWNGRADED|DISPUTED)\b", l[6]) and (cell == "STANDING" or cell.startswith("STANDING — downgrade voided:")):
+            fails.append(f"`{rid}`: its starting cell `{l[6][:40]}` is a verdict an earlier run gave: a bare STANDING is no verdict here — keep it (restated), void it with `STANDING — previous downgrade voided: <clause>`, or withdraw the record")
+        if "|" in cell or "|" in why:
+            fails.append(f"`{rid}`: a `|` in its `Verdict cell:` or `Rationale:` would split the table row and the block line — write it without one")
+        if cell.startswith("STANDING — previous downgrade voided:") and not re.match(r"^(DOWNGRADED|DISPUTED)\b", l[6]):
+            fails.append(f"`{rid}`: a previous downgrade is voided only on a row the continuity join carries one for; its starting cell reads `{l[6][:40]}`")
+        if cell.startswith("WITHDRAWN — "):
+            g = review_target_line(target, cell[len("WITHDRAWN — "):].split(": ")[0])
+            if not g or g == own:
+                fails.append(f"`{rid}`: a withdrawal cites the `file:line` of the code it rests on — a line of a file the target holds, never the row's own sink — before `: <reason>`")
+        if len(why.strip(" .;:,—-").split()) < 3:
+            fails.append(f"`{rid}`: `Rationale:` is one sentence of three words or more")
+        chk = r["Checked"].strip()
+        if chk.lower().rstrip(".") != "none in scope":
+            g = review_target_line(target, chk)
+            cited = review_cited(rec[3]) if rec else set()
+            if not g:
+                fails.append(f"`{rid}`: `Checked:` names a `file:line` the target holds (the control examined), or reads `none in scope`")
+            elif g == own or g in cited:
+                fails.append(f"`{rid}`: `Checked:` `{chk[:60]}` is a line the record already cites (its File, Flow or Also at): name the control examined beyond it, or `none in scope`")
+        if not re.match(r"^(VIABLE|MARGINAL|IMPRACTICAL)\b", r["Real-world"]):
+            fails.append(f"`{rid}`: `Real-world:` opens with VIABLE, MARGINAL or IMPRACTICAL")
+    longl = [i + 1 for i, l in enumerate(text.split("\n")) if len(l.encode("utf-8")) >= 2000]
+    if longl:
+        fails.append(f"lines over 2000 bytes: {', '.join(map(str, longl[:5]))}")
+    if sent is not None and sent.strip() != f"<!-- LLM-SAST-COMPLETE review={bid} rows={len(lines)} -->":
+        fails.append(f"last line reads `{sent[:60]}`, the sentinel is `<!-- LLM-SAST-COMPLETE review={bid} rows={len(lines)} -->`")
+    return not fails, fails
+
+
+def review_cut_times(cache: Path, plan: str) -> dict:
+    """batch id -> the epoch time the session cut it, from batches.md's `cut: <batch> <time>` lines."""
+    t = read(cache / "reviews" / "batches.md")
+    if (row(t, "started:") or "").strip() != review_started(plan):
+        return {}
+    return {m.group(1): float(m.group(2)) for m in re.finditer(r"^cut: ([rs]\d+) ([0-9.]+)$", t, re.M)}
+
+
+def review_cut(cache: Path, plan: str) -> bool:
+    """Part A ran `--review-batches` for this plan: batches.md holds this plan's `started:` — a run with no row in scope
+    cuts none, and its batches.md still says so."""
+    t = read(cache / "reviews" / "batches.md")
+    return bool(t) and (row(t, "started:") or "").strip() == review_started(plan)
+
+
+def review_not_run(plan: str) -> dict:
+    return {m.group(1): m.group(2) for m in re.finditer(r"^review not run: ([rs]\d+) — (.*)$", plan, re.M)}
+
+
+def review_state(target: Path, cache: Path, plan: str, skills: Path, cut_supplementary: bool) -> tuple:
+    """-> (state, [owed prompt paths], {batch id: why owed}). States: inactive, no batches, owed, complete."""
+    if not review_active(plan):
+        return "inactive", [], {}
+    order, by = review_batches_read(cache, plan)
+    if not review_cut(cache, plan):
+        return "no batches", [], {}
+    nr = review_not_run(plan)
+    owed, why = [], {}
+    for bid in order:
+        if bid in nr:
+            continue
+        rp = review_results(cache, bid)
+        if not rp.is_file():
+            why[bid] = "no review file"
+        else:
+            _, _, sent = review_parse(read(rp))
+            ok, fails = review_gate(target, cache, plan, skills, rp)
+            if sent is None:
+                why[bid] = "no sentinel"
+            elif not ok:
+                why[bid] = "gate: " + fails[0][:120]
+        if bid in why:
+            owed.append(cache / "reviews" / "prompts" / f"review-{bid}.md")
+    if cut_supplementary and not owed:
+        covered = Counter(review_identity(l[1], l[3], l[4], l[5], l[2]) for b in order for l in by[b])
+        new = []
+        for c, s in review_scope(plan, review_table(cache), review_records(cache), cache):
+            k = review_identity(c[0], c[2], c[3], s, c[1])
+            if covered[k] > 0:
+                covered[k] -= 1  # a repeated identity is covered once per batch line that holds it
+            else:
+                new.append((c, s))
+        if new and sum(1 for b in order if b.startswith("s")) < 2:  # one after part B, one after a repair
+            lines_s, rc_s = review_write_batches(target, cache, plan, skills, extra=new)
+            if rc_s:
+                return "refused", [], {"refused": lines_s[0][len("review batches: refused — "):]}
+            order2, _ = review_batches_read(cache, plan)
+            bid = [b for b in order2 if b.startswith("s")][-1]
+            why[bid] = f"supplementary: {len(new)} rows no batch held"
+            owed.append(cache / "reviews" / "prompts" / f"review-{bid}.md")
+    return ("owed" if owed else "complete"), owed, why
+
+
+def review_item55(target: Path, cache: Path, plan: str, skills: Path | None, table_rows: list, block_id: dict,
+                  wd_lines: list, body_text: str) -> tuple:
+    """Item (55), for main and for `--review-check` alike: every row Step 6 judges takes its verdict cell and its block's
+    `Adversarial:` line from its review record, word for word. Returns (recomputed, ok, fix)."""
+    cell_id = lambda c: re.sub(r"[`*]", "", c[0]).strip()
+    rv_order, rv_by = review_batches_read(cache, plan)
+    rv_nr = review_not_run(plan)
+    rv_lines: dict = {}
+    for b_ in rv_order:
+        for l_ in rv_by[b_]:
+            rv_lines.setdefault(review_identity(l_[1], l_[3], l_[4], l_[5], l_[2]), []).append((b_, l_))
+    rv_res, rv_owed = {}, []
+    for b_ in rv_order:
+        if b_ in rv_nr:
+            continue
+        rp_ = review_results(cache, b_)
+        ok_r = rp_.is_file() and review_parse(read(rp_))[2] is not None and review_gate(target, cache, plan, skills, rp_)[0] if skills else False
+        if not ok_r:
+            rv_owed.append(b_)
+            continue
+        for r_ in review_parse(read(rp_))[1]:
+            rv_res[(b_, r_["Finding"].split(" | ")[0].strip())] = r_
+    rv_used: dict = {}
+    n_rev = n_nr = n_nob = 0
+    bad55 = []
+    nsp = lambda s_: " ".join(re.sub(r"[`*]", "", s_ or "").split())
+    for c_, sev_ in review_scope(plan, table_rows, review_records(cache), cache):
+        ident_ = review_identity(c_[0], c_[2], c_[3], sev_, c_[1])
+        k_ = rv_used.get(ident_, 0); rv_used[ident_] = k_ + 1
+        hits_ = rv_lines.get(ident_) or []
+        hit_ = hits_[k_] if k_ < len(hits_) else None
+        adv_ = adversarial(block_id.get(c_[6].upper(), "")) or ""
+        if hit_ is None:
+            want_c, want_l = "not reviewed", "not reviewed (no review batch holds this row)"; n_nob += 1
+        elif hit_[0] in rv_nr:
+            want_c, want_l = "not reviewed", f"not reviewed (review {hit_[0]} did not complete)"; n_nr += 1
+        elif hit_[0] in rv_owed:
+            bad55.append(f"`{cell_id(c_)}`: review `{hit_[0]}` is owed — no sealed review file passing `--review-gate`")
+            continue
+        else:
+            r_ = rv_res.get((hit_[0], hit_[1][0]))
+            want_c = r_["Verdict cell"] if r_ else ""
+            want_l = f"{want_c} — {r_['Rationale']}" if r_ else ""
+            n_rev += 1
+            if want_c.startswith("WITHDRAWN — "):
+                bad55.append(f"`{cell_id(c_)}`: review `{hit_[1][0]}` withdrew it — its row reads `withdrawn`, its cell `n/a`")
+                continue
+        if nsp(c_[5]) != nsp(want_c):
+            bad55.append(f"`{cell_id(c_)}`'s verdict cell reads `{c_[5][:50]}` where its review gives `{want_c[:50]}`")
+        elif nsp(adv_) != nsp(want_l):
+            bad55.append(f"`{c_[6]}`'s `Adversarial:` line reads `{adv_[:60]}` where its review gives `{want_l[:60]}`")
+    n_wd = 0
+    for (b_, rid_), r_ in rv_res.items():
+        if not r_["Verdict cell"].startswith("WITHDRAWN — "):
+            continue
+        l_ = next((x_ for x_ in rv_by[b_] if x_[0] == rid_), None)
+        if not l_:
+            continue
+        n_wd += 1
+        ident_ = review_identity(l_[1], l_[3], l_[4], l_[5], l_[2])
+        wrows_ = [c for c in table_rows if c[4].lower() == "withdrawn" and review_identity(c[0], c[2], c[3], l_[5], c[1]) == ident_]
+        guard_ = nsp(r_["Verdict cell"][len("WITHDRAWN — "):].split(": ")[0])
+        if not wrows_ or nsp(wrows_[0][5]).lower() not in ("n/a", "na"):
+            bad55.append(f"`{l_[1]}`: its review `{rid_}` withdrew it — its row reads `withdrawn` and its cell `n/a`")
+        elif not any(n_.upper() == re.sub(r"[`*]", "", l_[1]).strip().upper() and guard_ in nsp(why_) for n_, why_ in wd_lines):
+            bad55.append(f"`{l_[1]}`: its appendix line reads `withdrawn: {l_[1]} — Step 6: {guard_}: …`, the guard its review cites")
+    nr_total = n_nr + n_nob
+    summ_m55 = re.search(r"^## Executive Summary\s*$", body_text, re.M | re.I)
+    summ55 = body_text[summ_m55.end():].split("\n## ", 1)[0] if summ_m55 else ""
+    if nr_total and not re.search(rf"\b{nr_total}\b[^\n]*\bnot reviewed\b|\bnot reviewed\b[^\n]*\b{nr_total}\b", summ55, re.I):
+        bad55.append(f"the Executive Summary names the {nr_total} findings not reviewed")
+    if not review_cut(cache, plan):
+        bad55.insert(0, "no review batches: STEP 3 part A runs `--review-batches` before any verdict")
+    n_prom = sum(1 for c in table_rows if c[4].lower() == "promoted" and review_record_of(c, review_records(cache)) is None)
+    fix55 = ("each row Step 6 judges takes its verdict cell and its block's `Adversarial:` line from its review record "
+             "word for word — `<Verdict cell>` and `<Verdict cell> — <Rationale>` — a reviewed line is never edited, "
+             "a row whose review fails is reviewed again (`--review-pending`): " + "; ".join(bad55[:3])
+             + (" …" if len(bad55) > 3 else "")) if bad55 else None
+    return (f"batches {len(rv_order)} | rows reviewed {n_rev} | not reviewed {nr_total} (batches not run "
+     f"{n_nr}, rows no batch holds {n_nob}) | owed batches {len(rv_owed)} | withdrawn by review {n_wd} | "
+     f"promoted rows judged by the writer {n_prom} | off their review {len(bad55)}", not bad55, fix55)
+
+
+def review_skill(plan: str) -> str:
+    """The skill a run's review prompts name: the one its plan's `wrapper:` row runs."""
+    return "llm-sast-scanner-convergence-loop" if review_mode(plan) == "cl" else "llm-sast-scanner-full-scan-loop"
+
+
+def review_check(target: Path, cache: Path, plan: str, skills: Path) -> tuple:
+    """`--review-check`: the check a convergence-loop parallel run gets once part B has written its report — item (55)
+    over the newest report the run wrote, and the coverage that keeps Step 6 with the dispatched reviews: every lens record
+    has a table row, every `body` row names a record, every finding block in the report is a table row's. Returns
+    (lines, ok)."""
+    lines, bad = [], []
+    st = review_started(plan)
+    names = re.findall(r"^report:\s*(" + REPORT_TOKEN + r")", plan, re.M)
+    if not names:  # no `report:` row: the newest report named for a time at or after this run's start
+        cands = sorted((n.name for n in target.glob("*sast_report-*.md")), key=report_key)
+        names = [n for n in cands if (re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", n) or [""])[0] >= st] if st else []
+        names = [n for n in names if re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", n) and re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", n).group(0) >= st]
+    report = read(target / names[-1]) if names else ""
+    if not report:
+        lines.append("recheck: report absent — no report named in a `report:` row or for a time after this run's `started:`")
+        return lines + ["recheck: mismatches 1 — report"], False
+    body_text = report.split("\n## Appendix", 1)[0]
+    appendix = report[len(body_text):]
+    blocks = [b for b in re.split(r"\n(?=(?:#+ )?\[(?i:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] VULN-)", body_text) if RECORD_RX.match(b)]
+    block_id = {RECORD_RX.match(b).group(2).upper(): b for b in blocks}
+    table_rows = review_table(cache)
+    wd_lines = [(re.sub(r"[`*]", "", n_).rstrip(":;,."), why) for n_, why in re.findall(
+        r"(?im)^\s*`?(?:>\s*)*(?:[-*+]|\d+[.)])?\s*\**withdrawn\**:?\**\s*\**`?([a-z][a-z-]*/(?:p\d+/)?[^`*\s—–]+)`?\**\s*(?:—|–|--|-)?\s*(.*)$", appendix)]
+    d55, ok55, fx55 = review_item55(target, cache, plan, skills, table_rows, block_id, wd_lines, body_text)
+    lines.append(f"recheck: adversarial reviews {d55}" + (f" | fix: {fx55}" if fx55 and not ok55 else ""))
+    if not ok55:
+        bad.append("adversarial reviews")
+    recs = review_records(cache)
+    named = {re.sub(r"[`*]", "", c[0]).strip().upper() for c in table_rows}
+    no_row = sorted(k for k in recs if k not in named)
+    no_rec = [c for c in table_rows if c[4].lower() == "body" and review_record_of(c, recs) is None]
+    row_ids = {c[6].upper() for c in table_rows if c[4].lower() in ("body", "promoted")}
+    no_tbl = sorted(b for b in block_id if b not in row_ids)
+    ok_c = not (no_row or no_rec or no_tbl)
+    fix_c = "; ".join(x for x in (
+        f"lens records with no table row: {', '.join(no_row[:4])}" if no_row else "",
+        f"`body` rows naming no lens record: {', '.join(re.sub(r'[`*]', '', c[0]) for c in no_rec[:4])}" if no_rec else "",
+        f"report blocks no `body` or `promoted` row names: {', '.join(no_tbl[:4])}" if no_tbl else "") if x)
+    lines.append(f"recheck: review coverage records {len(recs)} | table rows {len(table_rows)} | records with no row {len(no_row)} | "
+                 f"body rows naming no record {len(no_rec)} | report blocks with no row {len(no_tbl)}" + (f" | fix: {fix_c}" if fix_c else ""))
+    if not ok_c:
+        bad.append("review coverage")
+    last = next((l.strip() for l in reversed(report.splitlines()) if l.strip()), "")
+    sent_ok = last == "<!-- LLM-SAST-COMPLETE -->"
+    lines.append("recheck: sentinel " + ("present" if sent_ok else f"ABSENT (last line: {last[:60]}) | fix: the report's last line is `<!-- LLM-SAST-COMPLETE -->`, appended once it is fully written"))
+    if not sent_ok:
+        bad.append("sentinel")
+    lines.append(f"recheck: mismatches {len(bad)}" + (f" — {', '.join(bad)}" if bad else ""))
+    return lines, not bad
+
+
+def review_set_target(tgt: Path) -> None:
+    global TARGET_PREFIX
+    TARGET_PREFIX = str(tgt) + "/"
 
 
 def main() -> int:
@@ -2893,8 +3700,13 @@ def main() -> int:
     ap.add_argument("--duplicates", action="store_true", help="STEP 3: print every pair of table rows item (48) asks the writer to judge — kind, worker records, VULN ids, worker severities, classes, sinks, whether each key is a ledger row of the pre-write copy, entry points and the answer written — and exit")
     ap.add_argument("--needs-context", action="store_true", help="STEP 3: print every worker-file line outside a finding record that names a NEEDS CONTEXT judgement — `<lens>/p<n>:<line>`, its text, and the report's `needs context:` answer if it has one — the lines item (49) asks the writer to answer, and exit 0 (2 with no worker files)")
     ap.add_argument("--ledger-start", action="store_true", help="STEP 1: print the `ledger rows at start:` row, counted in the pre-write copy the plan's `started:` row names, and exit (0 counted; 2 no copy, a plan past STEP 1, or a copy whose ledger rows differ in number from the memory's)")
+    ap.add_argument("--review-batches", action="store_true", help="STEP 3 part A: cut the rows Step 6 judges into review batches — `reviews/batches.md` and one prompt per batch under `reviews/prompts/` — print `review batches: …`, and exit")
+    ap.add_argument("--review-pending", nargs="?", const="", metavar="cut", help="STEP 3: print `review: inactive | no batches | owed <n> | complete` and one `review pending: <prompt file> — <why>` line per batch still owed, and exit; `cut` also cuts the one supplementary batch of in-scope rows no batch holds")
+    ap.add_argument("--review-check", action="store_true", help="convergence-loop's parallel mode, after part B: item (55) and the review coverage of its report — print the lines and exit (0 ok, 1 not)")
+    ap.add_argument("--review-gate", metavar="FILE", help="a review worker's check of its file before its last line: print `review gate: ok`, or each failure, and exit (0 ok, 1 not)")
+    ap.add_argument("--review-not-run", nargs=2, metavar=("BATCH", "WHY"), help="STEP 3, the session: record a batch still owed after its third start as `review not run: <batch> — <why>` in the scan plan, and exit")
     args = ap.parse_args()
-    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "needs-context", "overlaps")
+    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "needs-context", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
                        if getattr(args, n.replace("-", "_"), None) is not None and getattr(args, n.replace("-", "_"), None) is not False), None)  # `--roster 0` is a mode too
     if args.record and other_mode:
         sys.stderr.write(f"recorded: nothing — --record records a plain recheck set, and this run is {other_mode}\n")
@@ -2913,6 +3725,50 @@ def main() -> int:
             ok_c, lines_c = prompt_lines(pp if pp.is_absolute() else tgt / pp, skills_c, tgt / ".llm-sast-scanner-cache")
         print("\n".join(lines_c))
         return 0 if ok_c else 1
+    if args.review_batches or args.review_pending is not None or args.review_gate or args.review_not_run or args.review_check:
+        tgt = Path(args.target).resolve(); review_set_target(tgt)
+        cache_r = tgt / ".llm-sast-scanner-cache"; plan_r = read(cache_r / "scan-plan.md")
+        skills_r = find_skills(args.skills, args.shipped)
+        if not skills_r:
+            print("review: error — skills directory not found (pass --skills <dir>); nothing done")
+            return 2
+        if args.review_gate:
+            gp = Path(args.review_gate); gp = gp if gp.is_absolute() else tgt / gp
+            ok_g, fails_g = review_gate(tgt, cache_r, plan_r, skills_r, gp)
+            print("review gate: ok" if ok_g else f"review gate: {len(fails_g)} to correct")
+            for f_ in fails_g:
+                print(f"  - {f_}")
+            return 0 if ok_g else 1
+        if not review_active(plan_r):
+            print("review: inactive — this plan predates the Review fan-out: Step 6 runs as before it")
+            return 0
+        if args.review_check:
+            if review_mode(plan_r) != "cl":
+                print("review check: error — `--review-check` is convergence-loop's; a full-scan-loop plan's check is the recheck itself")
+                return 2
+            lines_k, ok_k = review_check(tgt, cache_r, plan_r, skills_r)
+            print("\n".join(lines_k))
+            return 0 if ok_k else 1
+        if args.review_batches:
+            lines_b, rc_b = review_write_batches(tgt, cache_r, plan_r, skills_r)
+            print("\n".join(lines_b))
+            return rc_b
+        if args.review_not_run:
+            bid_, why_ = args.review_not_run
+            order_, _ = review_batches_read(cache_r, plan_r)
+            if bid_ not in order_:
+                print(f"review not run: error — `{bid_}` is no batch of `reviews/batches.md`; nothing recorded")
+                return 2
+            with open(cache_r / "scan-plan.md", "a", encoding="utf-8") as fh_:
+                fh_.write(f"review not run: {bid_} — {' '.join(why_.split())}\n")
+            print(f"recorded: review not run: {bid_} — {' '.join(why_.split())}")
+            return 0
+        state_, owed_, why_ = review_state(tgt, cache_r, plan_r, skills_r, cut_supplementary=(args.review_pending == "cut"))
+        print(f"review: {state_}" + (f" {len(owed_)}" if state_ == "owed" else "") + (f" — {why_['refused']}" if state_ == "refused" else ""))
+        for pp_ in owed_:
+            b_ = re.match(r"review-([rs]\d+)\.md$", pp_.name).group(1)
+            print(f"review pending: {pp_} — {why_.get(b_, 'owed')}")
+        return 0
     if args.needs_context:
         # the writer's worklist for item (49): every NEEDS CONTEXT line of the worker files, with its answer so far
         tgt = Path(args.target).resolve()
@@ -2920,7 +3776,7 @@ def main() -> int:
         if not wf_:
             print("needs-context: error — no worker files (`.llm-sast-scanner-cache/deep-*-results.md`) under the target; nothing listed")
             return 2
-        rn_ = args.report or (re.findall(r"^report:\s*(sast_report-\S+\.md)", read(tgt / ".llm-sast-scanner-cache" / "scan-plan.md"), re.M) or [None])[-1]
+        rn_ = args.report or (re.findall(r"^report:\s*(" + REPORT_TOKEN + r")", read(tgt / ".llm-sast-scanner-cache" / "scan-plan.md"), re.M) or [None])[-1]
         try:
             rp_ = tgt / rn_ if rn_ else None
             ok_r = bool(rp_ and rp_.is_file() and os.access(rp_, os.R_OK))
@@ -3252,7 +4108,7 @@ def main() -> int:
     emit("script sha256", f"{self_sha[:12]} = shipped {ship_sha[:12] if ship_sha else 'absent'} | {'match' if same else 'MISMATCH'}", None, same)
 
     # artifacts
-    report_name = args.report or (re.findall(r"^report:\s*(sast_report-\S+\.md)", plan, re.M) or [None])[-1]
+    report_name = args.report or (re.findall(r"^report:\s*(" + REPORT_TOKEN + r")", plan, re.M) or [None])[-1]
     report_path = target / report_name if report_name else None
     report = read(report_path) if report_path else ""
     if not report:
@@ -3297,6 +4153,7 @@ def main() -> int:
         return seen_, bad_
     dispatched_row = re.search(r"^workers dispatched:.*$", plan, re.M)
     block_id = {RECORD_RX.match(b).group(2).upper(): b for b in blocks}
+    review_on = review_active(plan)  # the Review fan-out applies (items 38 and 55)
 
     table_rows = []
     malformed = 0
@@ -3568,6 +4425,22 @@ def main() -> int:
         return (flow, "\n".join(others), sink, entry) if found else None
 
     record_also_memo: dict = {}
+    alias_memo: dict = {}
+    scope_paths_: list = []
+
+    def also_path(p_: str) -> str:
+        """A path a record's `Also at:` line writes short — a bare file name or a partial path that names no file of the
+        target — read as the one scope-manifest path ending in `/` and it; one that no manifest path ends with, or more
+        than one, is kept as written (item (40) then reads a block sink at that line ending with it as that sink)."""
+        if p_ not in alias_memo:
+            q_ = p_
+            if p_ and not os.path.isabs(p_) and target_lines(p_) is None:
+                if not scope_paths_:
+                    scope_paths_.extend(sp_ for _, sp_ in (scope_rows(cache) or []))
+                hits_ = [sp_ for sp_ in scope_paths_ if sp_.endswith("/" + p_)]
+                q_ = hits_[0] if len(hits_) == 1 else p_
+            alias_memo[p_] = q_
+        return alias_memo[p_]
 
     def record_also(row_id: str) -> list:
         """The sinks the `Also at:` line of the worker record a table row id names lists — one missing check's other sink
@@ -3612,7 +4485,7 @@ def main() -> int:
                 file_ = re.sub(r"^(?:\./)+", "", f_l.group(1))
             a_ = ALSO_RX.match(l)
             if a_:
-                out_ += [f"{p_}:{n_}" for p_, n_, _ in also_sinks(a_.group(1), file_)]
+                out_ += [f"{also_path(p_)}:{n_}" for p_, n_, _ in also_sinks(a_.group(1), file_)]
         record_also_memo[rid_] = out_
         return out_
 
@@ -4360,7 +5233,7 @@ def main() -> int:
 
     # 7. earlier reports
     er = row(plan, "earlier-reports:") or ""
-    earlier_listed = re.findall(r"(sast_report-\S+\.md)\s+(\d+)", er)  # (name, bytes) pairs of the `earlier-reports:` row
+    earlier_listed = re.findall(r"(" + REPORT_TOKEN + r")\s+(\d+)", er)  # (name, bytes) pairs of the `earlier-reports:` row
     listed = earlier_listed
     present = sum(1 for n, s in listed if (target / n).exists() and (target / n).stat().st_size == int(s))
     rep_er = ints(r"^earlier reports:\s*(\d+) recorded \| (\d+) present at recorded size", appendix)
@@ -4721,7 +5594,7 @@ def main() -> int:
     mat_line = row(appendix, "maturity:") or ""
     wr = ints(r"worker records (\d+) vs", mat_line)
     prev_pair = re.search(r"worker records \d+ vs (\S+) \| body \d+ vs (\S+)", mat_line)
-    prev_co_early = closeout_of(read(target / max(earlier_listed, key=lambda x: x[0])[0])) if earlier_listed else None  # the newest listed report's line
+    prev_co_early = closeout_of(read(target / max(earlier_listed, key=lambda x: report_key(x[0]))[0])) if earlier_listed else None  # the newest listed report's line
     exp_prev = (str(prev_co_early[0]), str(prev_co_early[4])) if prev_co_early else ("n/a", "n/a")
     prev_ok = bool(prev_pair) and (prev_pair.group(1), prev_pair.group(2)) == exp_prev
     worker_rows = len(table_rows) - len(carried_rows) - len(refuted_rows)
@@ -4745,14 +5618,16 @@ def main() -> int:
     emit("required lines", f"{len(REQUIRED_PREFIXES) - len(missing)}/{len(REQUIRED_PREFIXES)}" + (f" missing: {', '.join(missing)}" if missing else ""), None, not missing)
 
     # 14. verdicts carried / voided / bare
-    prev_name = args.previous or (max(earlier_listed, key=lambda x: x[0])[0] if earlier_listed else None)  # newest by timestamp, whatever the row's order
+    prev_name = args.previous or (max(earlier_listed, key=lambda x: report_key(x[0]))[0] if earlier_listed else None)  # newest by timestamp, whatever the row's order
     prev_text = read(target / prev_name) if prev_name else ""
     # the listed earlier reports' body blocks, oldest to newest (read once; item 26 reuses them)
     listed_names = {name for name, _ in earlier_listed}
     if earlier_listed:
-        earlier_paths = sorted(q for q in target.glob("sast_report-*.md") if q.name in listed_names)
+        earlier_paths = [q for q in report_files(target) if q.name in listed_names]
     else:
-        earlier_paths = sorted(q for q in target.glob("sast_report-*.md") if not report_name or q.name < report_name)
+        # before this run's report by its timestamp; a report name with none keeps the name comparison it always had
+        before_ = (lambda n_: report_key(n_) < report_key(report_name)) if report_name and report_key(report_name)[0] else (lambda n_: not report_name or n_ < report_name)
+        earlier_paths = [q for q in report_files(target) if before_(q.name)]
     src_blocks = {}
     for q in earlier_paths:
         qb = read(q).split("\n## Appendix", 1)[0]
@@ -4771,7 +5646,7 @@ def main() -> int:
         return (f_, stem_of(b)) if f_ else None
 
     prev_dd: dict[tuple, str] = {}
-    for name in sorted(src_blocks):
+    for name in sorted(src_blocks, key=report_key):
         down: dict[tuple, str] = {}
         voids: set = set()
         for sb in src_blocks[name]:
@@ -4883,7 +5758,7 @@ def main() -> int:
         else:
             reps_ = []
             try:
-                reps_ = sorted((m_.group(0), q_.name, q_) for q_ in target.glob("sast_report-*.md") for m_ in [re.search(STAMP16, q_.name)]
+                reps_ = sorted((m_.group(0), q_.name, q_) for q_ in report_files(target) for m_ in [re.search(STAMP16, q_.name)]
                                if m_ and (not started or m_.group(0) < started) and (not prev_stamp or m_.group(0) > prev_stamp))
             except OSError:
                 pass
@@ -4959,6 +5834,20 @@ def main() -> int:
         emit("step 1 rows unchanged", f"{'yes' if not edited and not removed else 'NO'} | edited {len(edited)} | removed {len(removed)} | corrected appends {sum(1 for l in now if '→ corrected' in l)}", None, not edited and not removed)
     else:
         emit("step 1 rows unchanged", f"copy {at_dispatch.name if at_dispatch else 'scan-plan.md.at-dispatch-<started>'} ABSENT", None, False)
+    # the copy's own write time, for a plan whose STEP 1 wrote the `repo:` row (this version's runs; an earlier version's
+    # plan and a phased run with no copy read nothing here): the copy is taken the moment `workers dispatched:` is
+    # written, before the first wave starts, so it is written within seconds of wave 1's `started` time. A copy written
+    # later was rebuilt from the plan as it stood then, and cannot show a STEP 1 row edited after the dispatch
+    if plan_repo(plan) is not None and at_dispatch is not None and at_dispatch.exists():
+        w1_ = re.search(r"^wave 1:.*?\bstarted (\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})", plan, re.M)
+        if w1_:
+            import datetime as _dt
+            dt_ = at_dispatch.stat().st_mtime - _dt.datetime.strptime(w1_.group(1), "%Y-%m-%d_%H-%M-%S").timestamp()
+            ok_ = dt_ <= DISPATCH_COPY_SLACK
+            emit("dispatch copy time", f"{at_dispatch.name} written {dt_:+.0f}s from wave 1's start" + ("" if ok_ else " | after the dispatch"), None, ok_,
+                 "a STEP 2 record: the copy is taken once, the moment `workers dispatched:` is written, and never written again — this "
+                 "one was written after its first wave started, so it can hold STEP 1 rows edited after the dispatch; it stays as it "
+                 "stands and the writer names this line in its final message")
 
     # 21. maturity streak — derived from the previous run line, found-late and the body-block comparison
     prev_closeout = closeout_of(prev_text)
@@ -5004,26 +5893,20 @@ def main() -> int:
         emit("risk-stable streak", f"not required (wrapper {'.'.join(map(str, wv_risk)) if wv_risk else 'absent'} before {'.'.join(map(str, RISK_STABLE_FROM))})", None, True)
 
     # 22. continuity join — the scan-plan's join line, its count, its listed ids and their cells
-    join_m = re.search(r"^continuity join: (\d+) rows carry a previous verdict(?: — (.*))?$", plan, re.M)
-    join_val = int(join_m.group(1)) if join_m else None
-    join_tail = (join_m.group(2) or "") if join_m else ""
-    join_fixes = re.findall(r"→ corrected (\d+) — (.*?)(?= at \S+|$)", join_tail)
-    if join_fixes:  # a repair appended a correction: the corrected count and list are what the run settled on
-        join_val = int(join_fixes[-1][0])
-        join_tail = join_fixes[-1][1]
-    join_lines = len(re.findall(r"^continuity join: ", plan, re.M))
+    jr = join_read(plan, cache)
+    join_val, join_lines, join_fixes, listed = jr["count"], jr["lines"], jr["corrected"], jr["ids"]
     no_earlier = re.match(r"^(0|none)\b", (row(plan, "earlier-reports:") or "").lower()) is not None
-    if join_m is None and no_earlier:  # nothing to join on a run without an earlier report: an absent line reads as 0
+    if join_val is None and no_earlier:  # nothing to join on a run without an earlier report: an absent line reads as 0
         join_val, join_lines = 0, 1
-    listed = re.findall(r"VULN-[A-Za-z0-9-]*\d", join_tail.split("→ corrected")[0]) if join_m else []
     def carries(vid: str) -> bool:
         a = adversarial(block_id.get(vid.upper(), "")) or ""
         return a.startswith(("DOWNGRADED", "DISPUTED", "STANDING — previous downgrade voided:"))
     listed_bare = sum(1 for vid in listed if vid.upper() in block_id and not carries(vid))
     computed = carried + changed + voided + bare
-    emit("continuity join", f"{computed} | listed {len(listed) if listed else 'ids absent'} | listed rows bare {listed_bare} | join lines {join_lines}{' | corrected' if join_fixes else ''}",
+    emit("continuity join", f"{computed} | listed {len(listed) if listed else 'ids absent'} | listed rows bare {listed_bare} | join lines {join_lines}{' | corrected' if join_fixes else ''}{' | ' + JOIN_FILE if jr['form'] == 'file' else ''}",
          str(join_val) if join_val is not None else "absent",
-         join_val is not None and join_val == computed and len(listed) == join_val and listed_bare == 0 and join_lines == 1)
+         join_val is not None and join_val == computed and len(listed) == join_val and listed_bare == 0 and join_lines == 1 and not jr["problems"],
+         "; ".join(jr["problems"][:3]) if jr["problems"] else None)
 
     # 23. sentinel — the report's last non-empty line
     last_line = next((l for l in reversed(report.splitlines()) if l.strip()), "")
@@ -5748,6 +6631,8 @@ def main() -> int:
         # a Step 6 verdict in one of its four forms: `STANDING`, `STANDING — downgrade voided: …`, `DOWNGRADED — <one of the
         # three triggers>: …`, `DISPUTED — …`; a `STANDING — <prose>` cell is none of them
         is_v = re.match(r"^STANDING(?:\s*—\s*downgrade voided:\s*\S.*)?$|^DOWNGRADED\s*—\s*(?:privileged position|non-default configuration|chained prerequisite)\s*:\s*\S|^DISPUTED\s*—\s*\S", cell_, re.I) is not None
+        if review_on and cell_.lower() == "not reviewed":
+            is_v = True  # the Review fan-out's own cell for a row whose review did not complete: item (55) says when
         if c[6].upper() not in join_ids:
             if rs_ in adv_set and not is_v:
                 vs_in.append(f"`{cell_id(c)}` (record {rs_}) reads `{cell_[:40]}`")
@@ -5854,8 +6739,15 @@ def main() -> int:
             rec_al_ = sorted({canon(rel(s_)) for s_ in rec_al_} - {own_f_})
             blk_al_ = sorted({canon(rel(s_)) for s_ in block_also(b)} - {own_f_})
             bad_al_ = block_also_bad(b)
-            if rec_al_ != blk_al_:
-                lay_x.append(f"`{bid_}` names {len(blk_al_)} `Also at:` sink(s) where its record and the records of its class merged into it name {len(rec_al_)}")
+            # a record sink kept as written (a short name more than one manifest path ends with) is the block's sink at
+            # that line whose path ends with it; every other difference is named, sink by sink
+            same_ = lambda b_, r_: b_ == r_ or (target_lines(r_.rsplit(":", 1)[0]) is None and b_.endswith("/" + r_))
+            lack_ = [r_ for r_ in rec_al_ if not any(same_(b_, r_) for b_ in blk_al_)]
+            extra_ = [b_ for b_ in blk_al_ if not any(same_(b_, r_) for r_ in rec_al_)]
+            if lack_ or extra_:
+                few_ = lambda l_: ", ".join(f"`{s_}`" for s_ in l_[:3]) + (" …" if len(l_) > 3 else "")
+                lay_x.append(f"`{bid_}`'s `Also at:` line " + " and ".join(x_ for x_ in (lack_ and "lacks " + few_(lack_), extra_ and "adds " + few_(extra_)) if x_)
+                             + " against the sinks its record and the records of its class merged into it name")
             if bad_al_:
                 lay_x.append(f"`{bid_}`: " + "; ".join(bad_al_[:2]))
     lay_bad = {x_ for lst_ in (lay_o, lay_f, lay_w, lay_e, lay_a, lay_x) for x_ in (s_.split("`")[1] for s_ in lst_)}
@@ -5863,7 +6755,7 @@ def main() -> int:
         ("the fields in STEP 3's order — Worker record, Entry point, CWE, File, Description, Impact, Flow, Evidence, Judge, Adversarial, Remediation, Reference — with no other line between them", lay_o),
         ("Evidence as a fenced code block", lay_f), ("`Worker record:` the row's worker record id", lay_w), ("`Entry point:` the row's entry-point cell", lay_e),
         ("the `Adversarial:` line the row's verdict cell, then ` — ` and the one-sentence rationale, never omitted — `Adversarial: not run (severity outside adv=)` for a `not run` row", lay_a),
-        ("the record's `Also at:` line after `Reference:`, its sinks as the record and the records of its class merged into it name them, one `<path>:<line>` each — no range, a file of the target", lay_x)) if lst_]
+        ("the record's `Also at:` line after `Reference:`, its sinks as the record and the records of its class merged into it name them, one `<path>:<line>` each — no range, a file of the target, a sink the record writes short as the one file it names", lay_x)) if lst_]
     emit("block layout", f"{lay_n - len(lay_bad)} of {lay_n} body and promoted blocks in the one layout | fields out of order, missing or with a line between {len(lay_o)} | Evidence not fenced {len(lay_f)} | Worker record not the row's {len(lay_w)} | Entry point not the row's {len(lay_e)} | Adversarial not the cell and a rationale {len(lay_a)}" + (f" | Also at not the record's {len(lay_x)}" if lay_x else ""),
          None, not lay_bad, ("every block is rendered from its row in the one layout — " + "; ".join(fix40)) if fix40 else None)
 
@@ -6095,7 +6987,7 @@ def main() -> int:
     def nc_cite(path_, line_, shown_):
         """None when the cite names a line of a source file of the target, else what is wrong."""
         n_ = target_lines(path_)
-        if n_ is None or re.match(r"(?i)(?:\.llm-sast-scanner-cache(?:/|$)|sast_report-[^/]*\.md$)", os.path.normpath(path_)):
+        if n_ is None or re.match(r"(?i)(?:\.llm-sast-scanner-cache(?:/|$)|sast_report-[^/]*\.md$|(?:[A-Za-z0-9._-]+_)?sast_report-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.(?:md|html)$)", os.path.normpath(path_)):
             return f"cites `{shown_}`, no source file of the target — the sink's path from the target directory"
         if not 1 <= line_ <= n_:
             return f"cites `{shown_}`, past the end of its {n_} lines"
@@ -6479,6 +7371,13 @@ def main() -> int:
              "as the rest of Step 6 gives") if bare54 else None
     emit("withdrawn guards", f"{len(bare54)} Step 6 withdrawals citing no file:line (of {len(step6_54)})", None, not bare54, fix54)
 
+    # 55. adversarial reviews — on a plan the Review fan-out applies to, every row Step 6 judges takes its verdict cell
+    # and its block's `Adversarial:` line from its review record, word for word; a row of a batch recorded `review not
+    # run:`, or one no batch holds, reads `not reviewed`, and the Executive Summary names how many
+    if review_on:
+        d55, ok55, fx55 = review_item55(target, cache, plan, skills, table_rows, block_id, wd_lines, body_text)
+        emit("adversarial reviews", d55, None, ok55, fx55)
+
     # 28. previous run residual — STEP 1 preserved the previous plan as previous-run-<started>/scan-plan.md and recorded its
     # last `recheck: mismatches` line as `previous run residual: <n> — <items>` (or `none` on a run with no earlier plan)
     prev_plan_path = cache / f"previous-run-{started}" / "scan-plan.md" if started else None
@@ -6506,7 +7405,7 @@ def main() -> int:
         else:
             ad_ = cache / f"scan-plan.md.at-dispatch-{ps_m.group(0)}"
             try:
-                rep_after = any(m_.group(0) > ps_m.group(0) and m_.group(0) < started for q_ in target.glob("sast_report-*.md") for m_ in [re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", q_.name)] if m_)
+                rep_after = any(m_.group(0) > ps_m.group(0) and m_.group(0) < started for q_ in report_files(target) for m_ in [re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", q_.name)] if m_)
             except OSError:
                 rep_after = False
             if rep_after and ad_.exists() and read(ad_) == prev_plan:
@@ -6667,7 +7566,7 @@ def main() -> int:
             users_n = bool(st_m) and datetime.datetime.fromtimestamp(born).strftime("%Y-%m-%d_%H-%M-%S") < st_m.group(0)
             emit("report name", f"{report_name} | no `sast_report-<date +%Y-%m-%d_%H-%M-%S>.md` timestamp in the name" + (" | a file from before this run" if users_n else ""), None, False,
                  "the `report:` row names a file from before this run's start: that file belongs to the user and is never renamed, rewritten or deleted — this run's report is written under a fresh `date +%Y-%m-%d_%H-%M-%S` name and that name appended as a new `report:` row" if users_n
-                 else "rename the report to `sast_report-` and a fresh `date +%Y-%m-%d_%H-%M-%S` output, and append that name to `.llm-sast-scanner-cache/scan-plan.md` as a new `report:` row")
+                 else "rename the report to `<repo>_sast_report-` (the repository-name prefix STEP 3 names it with) and a fresh `date +%Y-%m-%d_%H-%M-%S` output, and append that name to `.llm-sast-scanner-cache/scan-plan.md` as a new `report:` row")
         if m_ts and rp.exists():
             stamp = lambda s: datetime.datetime.strptime(s, "%Y-%m-%d_%H-%M-%S").timestamp()
             # the file's last write, or its rename: `mv` keeps the write time and moves the change time, so a report
@@ -6684,10 +7583,24 @@ def main() -> int:
                  + ("a file from before this run" if users else "LATER than the file it names" if later else "BEFORE the run's start" if before else "in order"), None, not later and not before and not users,
                  "rename the report to a fresh `date +%Y-%m-%d_%H-%M-%S` output and append that name to `.llm-sast-scanner-cache/scan-plan.md` as a new `report:` row — a report's name is the moment it is written, never a chosen time" if not users else
                  "the `report:` row names a report from before this run's start: that file belongs to the user and is never renamed, rewritten or deleted — this run's report is written under a fresh `date +%Y-%m-%d_%H-%M-%S` name and that name appended as a new `report:` row")
+        # the prefix: a plan whose STEP 1 recorded the repository's name (`repo:`) names this run's report with it; a plan
+        # without the row is an earlier version's run and reads nothing here, and an earlier run's report keeps its name
+        repo30 = plan_repo(plan)
+        if repo30 is not None and rp.exists():
+            st_p = rp.stat()
+            created_p = getattr(st_p, "st_birthtime", None) or st_p.st_mtime
+            earlier_p = bool(st_m) and created_p < datetime.datetime.strptime(st_m.group(0), "%Y-%m-%d_%H-%M-%S").timestamp()
+            if not earlier_p and not REPO_VALUE_RX.match(repo30):
+                emit("report prefix", f"{report_name} | repo row `{repo30}` is no repository name", None, False, REPO_FIX)
+            elif not earlier_p:
+                ok_p = report_name.startswith(f"{repo30}_sast_report-")
+                emit("report prefix", f"{report_name} | repo {repo30} | " + ("prefixed" if ok_p else f"NOT `{repo30}_sast_report-`"), None, ok_p,
+                     f"rename the report once to `{repo30}_sast_report-` and a fresh `date +%Y-%m-%d_%H-%M-%S` output and append that "
+                     "name to `.llm-sast-scanner-cache/scan-plan.md` as a new `report:` row — the plan's `repo:` row is the report's prefix")
     # recorded sets — a reading, not an item: each `recheck: mismatches` line in the plan closes a full set; a lone one is a subagent's own run
     # appended where only the session records (a reading, not a mismatch: a plan line is never removed)
     sets, lone = count_sets(read_raw(cache / "scan-plan.md"))
-    STEP12 = {"script sha256", "ledger rows at start", "checks", "step 1 rows unchanged", "wave rosters", "previous run residual"}
+    STEP12 = {"script sha256", "ledger rows at start", "checks", "step 1 rows unchanged", "dispatch copy time", "wave rosters", "previous run residual"}
     if MISMATCHES and all(m_ in STEP12 or m_ in PLAN_ONLY for m_ in MISMATCHES):
         # a reading, not an item: these lines are the session's STEP 1 and STEP 2 record, which no writer or repair changes
         LINES.append(f"recheck: repair none — every mismatch reads a STEP 1 or STEP 2 line ({', '.join(MISMATCHES)}), which the writer and a repair leave standing — {CMD}")

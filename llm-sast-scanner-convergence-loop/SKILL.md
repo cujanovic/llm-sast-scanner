@@ -6,11 +6,11 @@ description: >
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
   By DEFAULT (mode=parallel) it dispatches one subagent per vulnerability lens — each runs the convergence loop
   (Steps 1-5) constrained to its lens until convergence with 100% line coverage — then a consolidation subagent
-  merges results, runs Adversarial Impact Validation (Step 6) once, independently verifies every finding's
-  citations against the source, and writes a timestamped consolidated report.
+  merges results and verifies every finding's citations, review subagents run Step 6 in batches, and the
+  consolidator writes a timestamped consolidated report from their verdicts.
   With mode=single it runs the entire convergence loop in one context (strongest convergence/coverage guarantee).
 metadata:
-  version: "1.18.4"
+  version: "1.20.0"
   domain: application-security
   wraps: llm-sast-scanner
 ---
@@ -22,7 +22,7 @@ metadata:
 A driver command around the [`llm-sast-scanner`](../llm-sast-scanner/SKILL.md) skill. It performs an
 exhaustive, convergence-driven, line-by-line security audit of an entire repository passed as an argument.
 **By default it parallelizes the audit across subagents — one per vulnerability lens** — and consolidates
-their results with a single final adversarial pass. A single-context mode is available for the strongest
+their results, Step 6's adversarial pass run by review subagents one batch of findings each. A single-context mode is available for the strongest
 convergence guarantee.
 
 ## Arguments
@@ -49,7 +49,7 @@ llm-sast-scanner-convergence-loop <dir> [mode=parallel|single] [adv=critical,hig
 
 | Mode | Behavior | When |
 |------|----------|------|
-| **parallel** (default) | Run **Parallel Orchestration** below: D1 analysis → one subagent per lens runs the **Convergence Loop Procedure** constrained to its lens → consolidation subagent merges, runs the single adversarial pass, writes the report. | Default. Faster wall-clock; each lens converges in its own isolated context. |
+| **parallel** (default) | Run **Parallel Orchestration** below: D1 analysis → one subagent per lens runs the **Convergence Loop Procedure** constrained to its lens → consolidation subagent merges, review subagents run Step 6 in batches, the consolidator writes the report. | Default. Faster wall-clock; each lens converges in its own isolated context. |
 | **single** | Skip the orchestration; run the **Convergence Loop Procedure** once in this session across ALL lenses (rotating the lens each pass), then the final adversarial pass + report inline. | `mode=single`, or when subagents are unavailable, or when you want one context to own the ledger + coverage map end-to-end. |
 
 > **No recursion:** parallel-mode subagents run the **Convergence Loop Procedure** directly (as if `mode=single
@@ -177,8 +177,10 @@ language-agnostic classes — so each lens subagent loads its minimal set and al
 of "applicable classes". Also ensure `.llm-sast-scanner-cache/project-memory.md` exists — if absent, initialize it from
 the base skill's **Project Memory Protocol** template (cross-scan hints consumed by every lens as *hints,
 never authority*); add `.llm-sast-scanner-cache/` to the target repo's `.gitignore` if not already ignored. Then
-write/refresh `.llm-sast-scanner-cache/scan-plan.md` (see **Iterative Improvement Across Runs**): record
-`base-sha`, in-scope vs dropped lenses, the deep-dive file list (**the canonical set from mechanic 3**:
+write/refresh `.llm-sast-scanner-cache/scan-plan.md` (see **Iterative Improvement Across Runs**), its first lines the
+rows Step D3's review tools read, one per line — `wrapper: llm-sast-scanner-convergence-loop v<this SKILL.md's
+version>`, `started: <date +%Y-%m-%d_%H-%M-%S output>`, `target: <the target's absolute path>`, `base-sha: <git rev-parse
+HEAD output>` and `adv: <the adv value>` — written fresh each run; then record in-scope vs dropped lenses, the deep-dive file list (**the canonical set from mechanic 3**:
 `## Hotspots` + files churned since `last-scanned-sha` + prior confirmed-finding files + the prior run's thin
 areas from `## Coverage / depth notes`), prior findings to re-verify, and an
 "improve this run" list. On `new-scan`, hand each lens subagent its slice of this plan as part of its tail
@@ -246,11 +248,19 @@ Each lens subagent independently reads every in-scope line for its own coverage 
 scales with the number of lenses — this is the cost of per-lens parallelism. **Wait for all subagents to
 finish before proceeding.**
 
-### Step D3 — Consolidation + single adversarial pass
+### Step D3 — Consolidation, Step 6 review fan-out, report
 
-Launch one subagent:
+This Step D3 is convergence-loop's own `mode=parallel` consolidation, for a plan whose `wrapper:` row names
+`llm-sast-scanner-convergence-loop`; a full-scan-loop run never takes it — its STEP 3, with its writer prompt, its
+continuity join and its parts, is the full-scan-loop skill's own. Step 6 is run by review subagents this session starts, one batch of findings each, never by the consolidator: a
+consolidator that judged every finding of its own merge in one pass left each one as it had merged it. The
+consolidator is started twice — the **merge start**, then the **write-up start**, each start's prompt naming which —
+this session cuts and dispatches the reviews between the two and checks the report after the write-up. The review tools are the
+`llm-sast-scanner-full-scan-loop` skill's `recheck.py`, which keys on the plan rows D1 wrote.
 
-> First confirm all SIX `.llm-sast-scanner-cache/deep-*-results.md` files exist (injection, access-auth, crypto-data,
+**Merge start.** Launch one subagent:
+
+> This is the merge start of convergence-loop's Step D3. First confirm all SIX `.llm-sast-scanner-cache/deep-*-results.md` files exist (injection, access-auth, crypto-data,
 > server-side, protocol-infra, hardening-platform) **AND that each ends with the `<!-- LLM-SAST-COMPLETE ... -->`
 > completion sentinel**. If any is **missing OR lacks the sentinel** — a crashed / partial lens whose file may hold
 > only some passes — that lens is incomplete: re-run it and overwrite the partial file before consolidating,
@@ -260,9 +270,7 @@ Launch one subagent:
 > shows file and line counts equal to that manifest's, and lists no unread range; re-run any lens whose counts
 > diverge from that manifest (it was run against a different tree).
 > Then read all `.llm-sast-scanner-cache/deep-*-results.md` files and `.llm-sast-scanner-cache/architecture-threat-model.md`. Merge and de-duplicate findings across
-> lenses (same **entry point** + `file:line` + vuln class = one finding; **independent entry points that share a sink line stay separate** — per the base skill's *(entry point → sink)* finding-identity rule, so many routes funneling through one shared helper/DAO/render sink yield one finding **per route**, not one collapsed finding). Run the base `llm-sast-scanner` skill's **Step 6
-> (Adversarial Impact Validation)** ONCE over the full consolidated set with the `adv` value (default
-> `adv=critical,high,medium`), apply the STANDING / DOWNGRADED / DISPUTED / WITHDRAWN verdicts. Then, as an
+> lenses (same **entry point** + `file:line` + vuln class = one finding; **independent entry points that share a sink line stay separate** — per the base skill's *(entry point → sink)* finding-identity rule, so many routes funneling through one shared helper/DAO/render sink yield one finding **per route**, not one collapsed finding). Then, as an
 > **independent gate** (you did NOT author these per-lens findings), run the base skill's **Citation & Evidence
 > Verification** over every surviving finding — a `carried` record excepted, as that gate's Exception states: it is
 > copied word for word and never re-opened — re-open each cited `file:line` and confirm the path exists, the
@@ -287,9 +295,46 @@ Launch one subagent:
 > floor (a Hardening Note is valid ONLY for a gap behind an already-effective layer). A "no gadget / no impact"
 > demotion is accepted only if the lens proved the negative process-globally (framework/stdlib option reads + app
 > `if (obj.<flag>)` reads + attacker-controlled key AND value all ruled out); object-local reasoning ("the object
-> is just serialized downstream") is INVALID — send those back to the lens or promote to floor. Then write a
-> single timestamped report `sast_report-<timestamp>.md` (timestamp from `date +%Y-%m-%d_%H-%M-%S`) using the
-> base skill's report structure (Executive Summary; Critical/High/Medium/Low/Informational; Unverifiable;
+> is just serialized downstream") is INVALID — send those back to the lens or promote to floor. Then write
+> `.llm-sast-scanner-cache/disposition-table.md`: the header
+> `| worker record | entry point | sink file:line | class | disposition | verdict | body record |`, its separator row,
+> then one row per Judge-passed lens record — `<lens>/<the record's id as its heading states it>`, the finding's
+> entry point (the route, handler or job its Flow starts from), its `File:` sink as `file:line`, its class, its
+> disposition, verdict `—`, and the `VULN-NNN` id the report's block for it will carry — the disposition `body` for
+> the record a finding block stands for, `merged` for a duplicate folded into a `body` row's block (verdict `n/a`, the
+> body record that block's id), `withdrawn` for a record whose evidence failed the Citation & Evidence Verification
+> (verdict `n/a`); and a row per BURIED-SINK AUDIT promotion, worker record `promoted/<lens>`, the promoted finding's
+> entry point and sink, disposition `promoted`, verdict `—`. Then return: run no Step 6, give no verdict, write no
+> report and nothing under `.llm-sast-scanner-cache/reviews/`, and never run `--review-batches` or start a review.
+
+**Review dispatch (this session).** When the merge start returns, copy `<the llm-sast-scanner-full-scan-loop skill's
+directory>/recheck.py` unchanged to `.llm-sast-scanner-cache/recheck.py` and run, from the target,
+`python3 .llm-sast-scanner-cache/recheck.py --review-batches`: it sets aside whatever `reviews/` holds, cuts the rows
+Step 6 judges — a `body` or `promoted` row whose lens record's severity is in `adv=` — into batches of at most 25 by
+lens, and writes `reviews/batches.md` and one prompt per batch, `reviews/prompts/review-<batch>.md`. Start one review
+subagent per batch, all in parallel, its prompt that file's text exactly as written. When they return, run
+`python3 .llm-sast-scanner-cache/recheck.py --review-pending` and start again each batch it lists, three starts at
+most; record a batch still owed after its third start with
+`python3 .llm-sast-scanner-cache/recheck.py --review-not-run <batch> "<why>"`. Never write, edit or stand in for a
+review: a review file is a review subagent's, sealed by its last line.
+
+**Write-up start.** On `review: complete`, start the consolidator again:
+
+> This is the write-up start of convergence-loop's Step D3. `.llm-sast-scanner-cache/disposition-table.md` and the review files
+> `.llm-sast-scanner-cache/reviews/review-*-results.md` are written: keep the table's rows as they stand, never
+> write or edit a review file, and run no Step 6 of your own. Each row a batch in `reviews/batches.md` holds takes
+> its verdict cell from its review record's `Verdict cell:`, copied verbatim, and its finding block's
+> `**Adversarial:**` line is `<Verdict cell> — <Rationale>`, both copied verbatim; apply each verdict to the
+> finding's severity as the base skill's Step 6 and Severity Downgrade Rule direct. A row of a batch the plan records
+> as `review not run:` reads `not reviewed` in its cell and `not reviewed (review <batch> did not complete)` on its
+> line, and the Executive Summary names how many findings were not reviewed. A review whose cell is `WITHDRAWN — …`
+> makes its row `withdrawn` and its cell `n/a`, drops its block, and adds the appendix line
+> `withdrawn: <worker record> — Step 6: <the cell's text after WITHDRAWN — >`. Then write a
+> single timestamped report `<repo>_sast_report-<timestamp>.md` — timestamp from `date +%Y-%m-%d_%H-%M-%S`, `<repo>` the
+> repository's name as this command prints it, run from the target and copied as printed:
+> `repo=$(git remote get-url origin 2>/dev/null | sed -E 's#/+$##; s#.*[/:]##; s#\.git$##'); [ -n "$repo" ] || repo=$(basename "$PWD"); repo=$(printf '%s' "$repo" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | sed -E 's/^[-.]+//'); echo "${repo:-repo}"`
+> (the origin remote's repository name, else the target directory's; an earlier run's `sast_report-<timestamp>.md`
+> keeps its name and is still that run's report) — using the base skill's report structure (Executive Summary; Critical/High/Medium/Low/Informational; Unverifiable;
 > Hardening Notes; Positive Patterns; Remediation Priority). The body of each of the five severity sections is the ordered
 > sequence of that severity's findings, each written as one complete Finding Format record (base skill Step 7) in
 > plain markdown — the code fence around the template in Step 7 delimits the template, not the report — with the
@@ -298,7 +343,12 @@ Launch one subagent:
 > the Severity Histogram — the histogram is derived by counting the records, never the other way round — and the
 > report's appendix ends with a **Body/histogram reconciliation** block of five plain lines,
 > `<severity>: <records counted in body> / <histogram count>`, all equal, written after the recount and before the
-> completion sentinel. Exactly one report file is written per run. **Non-convergence escalation:** read each lens's
+> completion sentinel. Exactly one report file is written per run, and as its FINAL line, once it is fully written,
+> append `<!-- LLM-SAST-COMPLETE -->`. Then render a parallel triage view of that one
+> report beside it — an HTML rendering, not a second report: run `python3 <the base llm-sast-scanner skill's
+> directory>/report-to-triage-html.py <report-name>` where <report-name> is the report just written, and it writes
+> that name with its `.md` replaced by `.html` into the same directory; a non-zero exit or an absent Pygments
+> leaves it plain or absent and never fails the run, and the `.md` is unchanged. **Non-convergence escalation:** read each lens's
 > CONVERGENCE STATUS from its `deep-<lens>-results.md`; if ANY lens reports `NOT CONVERGED` (stopped at the
 > pass-5 ceiling or the pass-10 hard cap), the **Executive Summary MUST open with a prominent warning** that the audit did not saturate and is
 > likely INCOMPLETE for those lens(es) — name them and their last-pass new-bug counts, note that 100% coverage
@@ -316,7 +366,14 @@ Launch one subagent:
 > files and no regressions, else reset to 0; K=2 ⇒ mark
 > repo mature), the updated `risk-stable-streak` (increment if new-crit-high is 0, else reset to 0; K=2 ⇒ mark repo
 > risk-stable — a separate, reporting-only signal), and per-lens deep-pass vs. thin areas — so the next `new-scan`'s
-> `scan-plan.md` can target the thin areas and track cross-run convergence).
+> `scan-plan.md` can target the thin areas and track cross-run convergence). Append `report: <the report's file name>` to `scan-plan.md` once the report is written.
+
+**Review check (this session).** When the write-up returns, run `python3 .llm-sast-scanner-cache/recheck.py --review-pending
+cut`: a row the write-up changed or added that no batch holds is cut as a supplementary batch — review it as above
+and start the write-up again, two such rounds at most. Then run `python3 .llm-sast-scanner-cache/recheck.py --review-check` and
+read its lines; on `recheck: mismatches` above 0, start the consolidator once more as a repair naming those lines,
+which corrects only verdict cells, `Adversarial:` lines, table rows and the report to what the reviews and records
+say, and run `--review-check` again.
 
 When D3 finishes, tell the user the report path and summarize the highest-severity findings. **In parallel
 mode you are done here — do NOT also run the single-context procedure below.**
@@ -361,7 +418,7 @@ GROUND RULES
   (a minified or generated bundle) and committed package-manager runtimes (`.yarn/releases`, `.yarn/plugins`,
   `.pnp.cjs`, `.pnp.loader.mjs`), each listed in `.llm-sast-scanner-cache/scope-excluded.txt` with its measured byte length; and **the scanner's OWN outputs — the `.llm-sast-scanner-cache/` directory
   (architecture-threat-model.md, project-memory.md, scope-manifest.txt, `*-results.md`, final-report.md) and any
-  `sast_report-*.md` reports it wrote** (they are tool artifacts, not code under review). If a specific dependency
+  `sast_report-*.md` / `<repo>_sast_report-*.md` reports it wrote, with their `<repo>_sast_report-<timestamp>.html` views — that exact name, never other `.html` files, which are source** (they are tool artifacts, not code under review). If a specific dependency
   must be reviewed, do it deliberately — not as part of the line-by-line repo sweep.
   **Lock files and vendored/committed third-party source that ships stay IN scope** — dependency-confusion,
   plaintext-registry and integrity findings exist ONLY in the lock file, and vendored code is reachable at
@@ -380,7 +437,7 @@ GROUND RULES
   { git ls-files --cached --others --exclude-standard 2>/dev/null || find . -type f; } \
     | grep -ivE '(^|/)(node_modules|dist|build|out|\.git|\.llm-sast-scanner-cache|coverage)/' \
     | grep -ivE '\.(min\.js|bundle\.js|map|png|jpe?g|gif|webp|ico|pdf|zip|gz|jar|woff2?|ttf|mp4|so|dylib|dll|exe|wasm)$' \
-    | grep -ivE '(^|/)sast_report-.*\.md$' \
+    | grep -ivE '(^|/)(sast_report-[^/]*\.md|([^/]*_)?sast_report-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.(md|html))$' \
     | tr '\n' '\0' | xargs -0 grep -Il '' 2>/dev/null \
     | while IFS= read -r f; do \
         maxb=$(LC_ALL=C awk '{ if (length > m) m = length } END { print m + 0 }' "$f"); \
@@ -402,7 +459,7 @@ GROUND RULES
   exceeds 2000 bytes (a minified or generated bundle) — writing each as a `path<TAB>reason` row with the
   measured byte length to `.llm-sast-scanner-cache/scope-excluded.txt` (they are listed there, never read,
   counted against coverage, or partitioned). This is a mechanical limit of the reader, not a size judgment.
-  The `.llm-sast-scanner-cache` dir-exclude and the `sast_report-*.md` name-exclude keep the scanner's OWN
+  The `.llm-sast-scanner-cache` dir-exclude and the `sast_report-*.md` / `<repo>_sast_report-*.md` report and `<repo>_sast_report-<timestamp>.html` view name-excludes (that name only — any other `.html` is source and stays in scope) keep the scanner's OWN
   artifacts out of scope — **critical on a non-git target**, where the `find .` fallback honors no `.gitignore`,
   so without them the tool would read its own memory/results/reports back in as "source" and inflate the
   denominator. Seed the LOOP CONTROL coverage map from this list and tick each file off as its lines are read.
@@ -608,7 +665,7 @@ COVERAGE VERIFICATION (run whenever the loop stops — at convergence, the pass-
   ledger sink in the file is this range's when the range holds its line; and an unread range in it is written
   `<path>:<from>-<to>` within those bounds.
   List excluded paths (binaries, `node_modules/`, build output, derived artifacts cleared by the Step 1 skip
-  rule, the scanner's own `.llm-sast-scanner-cache/` + `sast_report-*.md`) separately as "excluded" — they are
+  rule, the scanner's own `.llm-sast-scanner-cache/` + `sast_report-*.md` / `<repo>_sast_report-*.md` reports and their `<repo>_sast_report-<timestamp>.html` views) separately as "excluded" — they are
   not coverage gaps. Lock files and vendored code that ships are in scope, so they never appear in that list.
 - If any in-scope file or line range was NOT fully read, run one more targeted pass over only the
   unread lines until coverage is 100%. (This coverage-completion pass does not count toward the
@@ -663,8 +720,8 @@ FINAL ADVERSARIAL PASS (run ONCE, after the loop is fully done)
   mode is self-review — be deliberately adversarial toward your own citations here.)
 OUTPUT (single-agent mode)
 - After the final adversarial pass, write a single consolidated report to the current dir named
-  `sast_report-<timestamp>.md`, where `<timestamp>` is the output of `date +%Y-%m-%d_%H-%M-%S`
-  (e.g., `sast_report-2026-06-11_14-30-05.md`). Use the skill's report structure (Executive Summary;
+  `<repo>_sast_report-<timestamp>.md`, where `<timestamp>` is the output of `date +%Y-%m-%d_%H-%M-%S` and `<repo>`
+  what the REPORT NAME command in Notes prints (e.g., `myapp_sast_report-2026-06-11_14-30-05.md`). Use the skill's report structure (Executive Summary;
   Critical/High/Medium/Low/Informational; Unverifiable; Hardening Notes; Positive Patterns; Remediation
   Priority), with exact file paths + line numbers and concrete remediations. The body of each of the five severity sections is the ordered
   sequence of that severity's findings, each written as one complete Finding Format record (base skill Step 7) in
@@ -677,6 +734,10 @@ OUTPUT (single-agent mode)
   completion sentinel. Exactly one report file is written per run. As the report's FINAL line, append
   `<!-- LLM-SAST-COMPLETE -->` once it is fully written, so any resume/skip check can tell a finished report from
   a crashed partial one.
+- Render a parallel triage view beside the report — an HTML rendering of that one report, not a second report: run
+  `python3 <the base llm-sast-scanner skill's directory>/report-to-triage-html.py <report-name>` where <report-name>
+  is the report just written; it writes that name with its `.md` replaced by `.html` into the current dir. A
+  non-zero exit or an absent Pygments leaves it plain or absent and never fails the run; the `.md` is unchanged.
 - NON-CONVERGENCE ESCALATION (report body, not just the loop log). If the CONVERGENCE STATUS was
   `NOT CONVERGED` (EITHER forced stop — the pass-5 ceiling without extending, or the pass-10 hard cap), the
   **Executive Summary** MUST open with a prominent warning that the audit did not saturate and is likely
@@ -707,8 +768,12 @@ OUTPUT (single-agent mode)
 
 ## Notes
 
-- The report filename uses a real timestamp: compute it with `date +%Y-%m-%d_%H-%M-%S` and write
-  `sast_report-<timestamp>.md` to the current working directory.
+- REPORT NAME. The report filename is the repository's name and a real timestamp: compute the timestamp with
+  `date +%Y-%m-%d_%H-%M-%S` and the name with this command, run from the target and copied as printed —
+  `repo=$(git remote get-url origin 2>/dev/null | sed -E 's#/+$##; s#.*[/:]##; s#\.git$##'); [ -n "$repo" ] || repo=$(basename "$PWD"); repo=$(printf '%s' "$repo" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | sed -E 's/^[-.]+//'); echo "${repo:-repo}"`
+  (the origin remote's repository name, else the directory's, kept to letters, digits, `.`, `_` and `-`) — and write
+  `<repo>_sast_report-<timestamp>.md` to the current working directory. An earlier run's `sast_report-<timestamp>.md`
+  keeps the name it was written with and is still that run's report; reports are ordered by their timestamp.
 - The final consolidation reuses the base skill's **Step 6 (Adversarial Impact Validation)** and **Step 7
   (Report Findings — severity model + Citation & Evidence Verification)**; run them once over the
   consolidated, Judge-passed findings only.
