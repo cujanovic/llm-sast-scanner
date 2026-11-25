@@ -42,11 +42,11 @@ FENCE_RX = re.compile(r"^\s*(?:```|~~~)")  # a fence line as `unfenced()` reads 
 # names it (`<repo>_sast_report-…`). Both forms are reports — an earlier run's report keeps the name it was written
 # under — so every read of a report name, a row's or a file's, goes through these, and reports are ordered by the
 # timestamp after `sast_report-`, never by the whole name: a prefix sorts a newer report before an older one.
-REPORT_TOKEN = r"(?:[A-Za-z0-9._-]+_)?sast_report-\S+\.md"
+REPORT_TOKEN = r"(?:[A-Za-z0-9._-]+_)?sast_report-\S+(?<!\.grouped)\.md"  # a `<report>.grouped.md` view is never a report
 # a dispatch copy taken the moment `workers dispatched:` is written lands within seconds of wave 1's `started` time;
 # a copy rebuilt later from the plan lands minutes after it
 DISPATCH_COPY_SLACK = 60
-REPORT_FILE_RX = re.compile(r"^(?:sast_report-.*|[A-Za-z0-9._-]+_sast_report-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.md$")  # a prefixed name only with its timestamp
+REPORT_FILE_RX = re.compile(r"^(?!.*\.grouped\.md$)(?:sast_report-.*|[A-Za-z0-9._-]+_sast_report-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.md$")  # a prefixed name only with its timestamp
 REPORT_STAMP_RX = re.compile(r"sast_report-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})")
 
 
@@ -101,9 +101,14 @@ VERDICT_RX = re.compile(r"(DOWNGRADED|DISPUTED) — [^—]*(`[^`]+`|[A-Za-z0-9_.
 VOIDED_RX = re.compile(r"STANDING — previous downgrade voided: [^—]*(`[^`]+`|[A-Za-z0-9_./-]+:[0-9]+)")
 LEDGER_RX = re.compile(r"^([a-z][a-z0-9_]*) \| ([^|]+:[0-9]+(?:-[0-9]+)?) \|(.*)$")
 ENTRY_LINE_RX = re.compile(r"^\|?\s*`?[^|`\s]+:\d+`?\s*\|")  # an entry line opens with its file:line, table pipe allowed
-RECORD_RX = re.compile(r"^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] (VULN-[A-Za-z0-9-]*\d)", re.I)
+# a record id as its heading states it, read to its end: letters and digits in hyphen-joined parts (`VULN-001`,
+# `VULN-P87-AA-005`, `VULN-p3-upload-size`) — an id that does not end in a digit is never cut back to one that does
+VULN_ID = r"VULN-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+RECORD_RX = re.compile(r"^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] (" + VULN_ID + r")", re.I)
 CL_SEV_RX = re.compile(r"\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Za-z]*)\]", re.I)
-CL_ID_RX = re.compile(r"`?\b(?!(?:CWE|CVE|GHSA)-)([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+)\b`?")
+# a convergence-loop lens id: hyphen-joined parts, a digit among them (`INJ-001`, `SSRF-1`, `VULN-p3-upload-size`) — a
+# hyphenated word with no digit (`Cross-Site`) is a class name, never an id
+CL_ID_RX = re.compile(r"`?\b(?!(?:CWE|CVE|GHSA)-)(?=[A-Za-z0-9-]*\d)([A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+)\b`?")
 
 
 def cl_records(text: str) -> list:
@@ -140,7 +145,7 @@ def cl_records(text: str) -> list:
             sv = m.group(1) if m else None
         res.append((sv, id_, b))
     return res
-ANY_RECORD_RX = re.compile(r"^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\] (VULN-[A-Za-z0-9-]*\d)", re.I)
+ANY_RECORD_RX = re.compile(r"^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\] (" + VULN_ID + r")", re.I)
 CONFIG_PHRASES = re.compile(
     r"disabled by default|enabled by default|default configuration|environment-gated|"
     r"non-production|only when the flag|unless configured", re.I)
@@ -441,6 +446,13 @@ def canon(sink: str) -> str:
     return re.sub(r"(-\d+)+$", "", sink.strip())
 
 
+def table_cells(s: str) -> list:
+    """A disposition-table row's cells, its outer pipes aside, split at ` | ` — an empty cell (`| |`) read as an empty cell,
+    never joined to the cell after it: a row whose verdict cell is still empty is a row of seven cells. `||` with nothing
+    between is left as written: a cell may quote code (`a || b`)."""
+    return re.sub(r"\|[ \t]+(?=\|)", "|  ", s.strip()).strip("|").split(" | ")
+
+
 def key_of(cls: str, sink: str) -> str:
     return f"{cls}|{canon(rel(sink))}"
 
@@ -518,7 +530,7 @@ def also_sinks(text: str, file_path: str | None = None) -> list[tuple[str, int, 
 # group's line (base skill, Deduplication & Sink Location). In some runs, workers put decoder-depth sinks on a schema
 # group's `Also at:` line and stopped at STEP 3 on it; another run merged such a finding into the group and read clean.
 EP_IDENT = r"[A-Za-z_$][\w$]*"
-REC_HEAD_RX = re.compile(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\**\s+\**(VULN-[A-Za-z0-9-]*\d)", re.I)
+REC_HEAD_RX = re.compile(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\**\s+\**(" + VULN_ID + r")", re.I)
 ANY_HEAD_RX = re.compile(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\]", re.I)
 
 
@@ -874,6 +886,83 @@ def find_skills(explicit: str | None, shipped: str | None) -> Path | None:
         if (c / "llm-sast-scanner" / "references").is_dir():
             return c
     return None
+
+
+def residual_parse(text: str | None):
+    """A `previous run residual:` value — `<n>` and its items (after ` — `), or None; a trailing parenthetical or note after
+    the count is ignored, and so is the recheck line's own trailing command (` — python3 .llm-sast-scanner-cache/recheck.py`),
+    which a row copied from the line carries and which names no item."""
+    text = re.sub(r"\s+—\s+python3?\s+\S*recheck\.py\b.*$", "", (text or "").strip())
+    m = re.match(r"^(\d+)\b(.*)$", text)
+    if not m:
+        return None
+    tail = m.group(2)
+    return int(m.group(1)), (tail.split(" — ", 1)[1] if " — " in tail else "")
+
+
+def residual_items(text: str) -> set:
+    """The items of a residual value: `0 — none` and `0` say the same thing, no items."""
+    return {s.strip() for s in (text or "").split(",") if s.strip() and s.strip().lower() != "none"}
+
+
+def residual_of_copy(prev_plan: str, read_row) -> tuple | None:
+    """What a plan's `previous run residual:` row must read, from the earlier plan's copy, where that is certain: (n, items)
+    from the copy's last `recheck: mismatches` line, or — the copy holding no such line — from the copy's own residual row
+    (the earlier run ended before its recheck set and resolved nothing). None when neither is readable."""
+    last_ = [m for m in (re.match(r"^recheck: mismatches (\d+)(?: — (.*))?$", l.split(" — python3", 1)[0].rstrip())
+                         for l in prev_plan.splitlines() if l.startswith("recheck: mismatches ")) if m]
+    if last_:
+        return int(last_[-1].group(1)), {s.strip() for s in (last_[-1].group(2) or "").split(",") if s.strip()}
+    if any(l.startswith("recheck: mismatches ") for l in prev_plan.splitlines()):
+        return None
+    inh_ = residual_parse(read_row(prev_plan, "previous run residual:"))
+    return (inh_[0], residual_items(inh_[1])) if inh_ else None
+
+
+def earlier_run_marks(cache: Path, started: str | None, st_ts: float | None) -> tuple:
+    """What an earlier run left in the cache (item (16)'s reading, and STEP 1's command): (the stamps of earlier runs that
+    dispatched — their at-dispatch copies and previous-run directories holding workers or a dispatched plan — and that
+    run's working files still older than this run's start: worker files, prompts and tables)."""
+    STAMP_ = r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}"
+    older_ = set()  # the stamps of earlier runs that dispatched: their at-dispatch copies, their previous-run directories
+    try:
+        cache_items = list(cache.iterdir()) if cache.is_dir() else []
+    except OSError:
+        cache_items = []
+    for q_ in cache_items:
+        m_ = re.match(r"^(scan-plan\.md\.at-dispatch-|previous-run-)(" + STAMP_ + r")$", q_.name)
+        if not (m_ and started and m_.group(2) < started):
+            continue
+        try:
+            if m_.group(1).startswith("scan-plan") and q_.is_file():
+                older_.add(m_.group(2))
+            elif m_.group(1) == "previous-run-" and q_.is_dir() and (any(q_.glob("deep-*-results.md")) or "workers dispatched:" in read(q_ / "scan-plan.md")):
+                older_.add(m_.group(2))  # a directory holding an earlier run's workers or dispatched plan — a plan alone is a STEP 1 begun again
+        except OSError:
+            continue
+    # an earlier run's working files still older than this run's start: its worker files, prompts and tables
+    old_files = []
+    try:
+        cands_ = list(cache.glob("deep-*-results.md")) + list((cache / "prompts").glob("*.md")) + [cache / n_ for n_ in ("disposition-table.md", "handoff-table.md", "writer-prompt.md", "repair-prompt.md")]
+    except OSError:
+        cands_ = []
+    for q_ in cands_:
+        try:
+            mt_ = q_.stat().st_mtime
+        except OSError:
+            mt_ = None  # a dangling link or an unreadable file dates nothing
+        if mt_ is not None and st_ts is not None and mt_ < st_ts:
+            old_files.append(q_)
+    return older_, old_files
+
+
+def earlier_in_copy_dir(prd: Path) -> bool:
+    """This run's previous-run-<started>/ holds an earlier run's worker files: the files STEP 1 moved there are counted on
+    the plan's `stale worker files moved:` row even when nothing else of that run is left in the cache."""
+    try:
+        return prd.is_dir() and any(prd.glob("deep-*-results.md"))
+    except OSError:
+        return False
 
 
 def frontmatter_version(skill_dir: Path) -> str | None:
@@ -2244,7 +2333,7 @@ def ep_meets(cell: str, ep: str, flow: str, id_lines: str, sink: tuple | None) -
     naming word of the `Entry point:` line is in the cell; or when the two share a name of twelve letters or more. A cell
     of generic words meets it only when the `Entry point:` line holds at least half of them; a cell with no word, never. An
     entry point that names several (`;`, `every`, two `file:line`s) is met by any cell that names something of its own."""
-    idx = lambda s_: re.sub(r"(?:\b[a-z][a-z-]*/p\d+/)?VULN-[A-Za-z0-9-]*\d", " ", s_)  # an id, with its `<lens>/p<n>/`
+    idx = lambda s_: re.sub(r"(?:\b[a-z][a-z-]*/p\d+/)?" + VULN_ID, " ", s_)  # an id, with its `<lens>/p<n>/`
     base = lambda s_: re.sub(r"(?:[\w.~-]+/)+([\w-][\w.-]*\.[A-Za-z]{1,5})\b", r"\1", re.sub(r"[`*]", "", s_))  # a file path by its name
     c_, e_ = ep_norm(idx(cell)), ep_norm(ep)
     if c_ and c_ == e_:
@@ -3029,7 +3118,7 @@ def review_adv(plan: str) -> set:
 
 
 JOIN_FILE = "continuity-join.md"
-JOIN_ID_RX = r"VULN-[A-Za-z0-9-]*\d"
+JOIN_ID_RX = VULN_ID
 
 
 def join_read(plan: str, cache: Path | None) -> dict:
@@ -3098,7 +3187,7 @@ def review_table(cache: Path) -> list:
         s = line.strip()
         if "|" not in s or re.match(r"^\|?\s*(worker record|-{2,}|:?-+:?)\s*\|", s, re.I):
             continue
-        raw = [c.strip() for c in s.strip("|").split(" | ")]
+        raw = [c.strip() for c in table_cells(s)]
         cells = [strip_cell(c) for c in raw]
         if len(cells) == 7 and cells[4].lower() in words:
             cells[5] = raw[5]  # the verdict cell as written: a carried cell ends in a backticked identifier strip_cell would cut
@@ -3278,16 +3367,127 @@ def review_missed_carries(target: Path, cache: Path, plan: str, rows: list) -> l
     return out
 
 
+MERGE_CUT_FROM = (2, 30, 2)  # the full-scan-loop version whose cut refuses, once a run, the merges no later line can allow
+LEDGER_CUT_FROM = (2, 30, 5)  # the full-scan-loop version whose cut also refuses a ledger key of the pre-write copy merged away
+POOL_FROM = (2, 30, 6)  # the full-scan-loop version whose item (25) reads a declared worker pool in place of waves
+HEADCLASS_FROM = (2, 30, 11)  # the full-scan-loop version whose block layout reads a body block's heading class as its row's class cell
+STALE_FROM = (2, 30, 10)  # the full-scan-loop version whose STEP 1 command reads the earlier run's worker files moved aside and their count
+RESIDUAL_FROM = (2, 30, 9)  # the full-scan-loop version whose STEP 1 command reads the plan's `previous run residual:` row and
+# whose item (28) reads that row, here and in the next run's copy, as corrected by a ` → corrected <value>` append
+EXCLUDE_FROM = (2, 30, 8)  # the full-scan-loop version whose STEP 1 command reads the cache listed in .git/info/exclude
+PARTNER_FROM = (2, 30, 7)  # the full-scan-loop version whose item (4) lets a row join the block its pair partner is merged into,
+# and whose cut names each refused row's `--duplicates` pairs for part A to judge
+POOL_RX = re.compile(r"^dispatch: pool of at most (\d+)\s*$", re.M)
+
+
+def plan_pool(plan: str):
+    """The pool a plan's dispatch declares — `dispatch: pool of at most <P>`, written under `workers dispatched:` by a
+    session that starts its workers through a bounded pool instead of waves — or None (waves, or a plan before POOL_FROM)."""
+    w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    m = POOL_RX.search(plan)
+    return int(m.group(1)) if m and w and tuple(int(x) for x in w.groups()) >= POOL_FROM and int(m.group(1)) > 0 else None
+MERGE_REFUSAL = "merge-refusal.md"
+MERGE_PASS_TIMEOUT = 1800
+
+
+def review_merge_gated(plan: str) -> bool:
+    """A plan whose first cut reads its merges: full-scan-loop at MERGE_CUT_FROM or later (review_mode `full`)."""
+    w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    return review_mode(plan) == "full" and bool(w) and tuple(int(x) for x in w.groups()) >= MERGE_CUT_FROM
+
+
+def review_partner_gated(plan: str) -> bool:
+    """A plan whose item (4) reads a merge into the block a pair partner is merged into, and whose cut names each refused
+    row's listed pairs: full-scan-loop at PARTNER_FROM or later."""
+    w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    return bool(w) and tuple(int(x) for x in w.groups()) >= PARTNER_FROM
+
+
+def review_ledger_gated(plan: str) -> bool:
+    """A plan whose cut also refuses a merged row whose key is a ledger row of the pre-write copy: full-scan-loop at
+    LEDGER_CUT_FROM or later — no line written later allows that merge (the row stays `body`, its pair `linked`)."""
+    w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    return bool(w) and tuple(int(x) for x in w.groups()) >= LEDGER_CUT_FROM
+
+
+def review_merge_pass(target: Path, cache: Path, plan: str, skills: Path) -> tuple:
+    """What the cut reads before it cuts: (rows, note) — rows the `merged` rows `--merge-identity` names, as (row, kept VULN
+    id, fix); the note when the pass did not run to its count line, and then no rows, so the cut goes ahead: a cut that
+    cannot run leaves a run with no reviews and no report. A plan this applies to: full-scan-loop at MERGE_CUT_FROM."""
+    if not review_merge_gated(plan):
+        return [], ""
+    import subprocess
+    try:
+        p = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--target", str(target), "--skills", str(skills),
+                            "--merge-identity"], cwd=target, capture_output=True, text=True, timeout=MERGE_PASS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"merge identity: not read ({type(exc).__name__}) — the cut went ahead"
+    out = p.stdout.splitlines()
+    last = next((l for l in reversed(out) if l.startswith("merge identities: ")), "")
+    rows = [tuple(l[len("merge identity: "):].split(" | ", 2)) for l in out if l.startswith("merge identity: ")]
+    rows = [r for r in rows if len(r) == 3]
+    mal = next((int(l.split()[-1]) for l in out if re.fullmatch(r"merge table: malformed rows \d+", l)), 0)
+    if mal:  # a row the table holds unparsed (an empty cell splits short): the reading would miss it — not this cut's
+        return [], (f"merge identity: not read — {mal} table row(s) do not parse as seven cells (an empty cell reads as "
+                    f"none: write `—`); a later cut reads the merges")
+    if p.returncode != 0 or not re.fullmatch(r"merge identities: \d+", last) or int(last.split()[-1]) != len(rows):
+        why = (p.stdout + p.stderr).strip().splitlines()
+        return [], f"merge identity: not read (exit {p.returncode}{': ' + why[-1][:120] if why else ''}) — the cut went ahead"
+    return rows, ""
+
+
+def review_merge_refusal(target: Path, cache: Path, plan: str, rows: list) -> list:
+    """Write `merge-refusal.md` — the run's `started:` row, `refused: <n>` and one line per row: row, kept VULN id, item
+    (4)'s fix — once a run, at its first cut, whatever it finds: a later cut of the run refuses no merge. A row undone at a
+    sink and class whose earlier verdict stands starts with that verdict, as any `body` row there must. Returns the lines."""
+    sd = review_standing(target, plan)
+    tab = {re.sub(r"[`*]", "", c[0]).strip(): c for c in review_table(cache)}
+    lines = []
+    for r_, v_, f_ in rows:
+        c = tab.get(r_)
+        k_ = (canon(rel(re.sub(r"[`*]", "", c[2]).strip())), re.sub(r"[`*]", "", c[3]).strip()) if c else None
+        carry = (f" — its own `body` row starts with the earlier report's {sd[k_]} as its cell, and the continuity join lists it"
+                 if k_ in sd and f_.startswith("undo") else "")
+        lines.append((f"{r_} | {v_} | {f_}{carry}").encode("utf-8")[:1900].decode("utf-8", "ignore"))
+    (cache / MERGE_REFUSAL).write_text(
+        "# merged rows the cut refused, once, by recheck.py: one line per row — row, the body row it was merged into, item (4)'s fix\n"
+        + f"started: {review_started(plan)}\nrefused: {len(rows)}\n" + "".join(l + "\n" for l in lines))
+    return lines
+
+
 def review_write_batches(target: Path, cache: Path, plan: str, skills: Path, extra: list | None = None) -> tuple:
     """Cut the in-scope rows into batches — by lens, in table order, REVIEW_BATCH a batch — and write batches.md and one
     prompt file per batch. With `extra`, append one supplementary batch `s<k>` of those rows instead. Returns (lines)."""
     rd = cache / "reviews"; pd = rd / "prompts"
     tpl = review_template(skills)
     miss = review_missed_carries(target, cache, plan, [c for c, _ in extra] if extra is not None else review_table(cache))
-    if miss:  # before anything is set aside or written: the session gives part A (or the repair) this line and cuts again
-        return [f"review batches: refused — {len(miss)} body row(s) at a sink and class whose earlier verdict stands start "
-                f"without it; each starts with that carried verdict in its cell, and the continuity join lists it: "
-                + "; ".join(miss[:4]) + (" …" if len(miss) > 4 else "") + " — nothing cut"], 2
+    # the run's first cut reads the merges no later line can allow; once `merge-refusal.md` holds this run's `started:` row,
+    # a later cut refuses none, whatever it finds — a cut refused twice leaves a run with no report
+    mrf = read(cache / MERGE_REFUSAL)
+    m_once = bool(mrf) and (row(mrf, "started:") or "").strip() == review_started(plan)
+    mrows, mnote = review_merge_pass(target, cache, plan, skills) if extra is None else ([], "")
+    m_new = bool(mrows) and not m_once
+    # the run's one merge reading, spent at this cut — refusing, clean or crashed — save on a table it could not parse
+    # when this cut goes ahead: a cut refused for carries is followed by another, which must refuse no merge
+    m_unread = mnote.startswith("merge identity: not read — ")
+    if extra is None and not m_once and review_merge_gated(plan) and not (m_unread and not miss):
+        review_merge_refusal(target, cache, plan, mrows)
+    if miss or m_new:  # before anything is set aside or written: the session gives part A (or the repair) this line and cuts again
+        parts = []
+        if miss:
+            parts.append(f"{len(miss)} body row(s) at a sink and class whose earlier verdict stands start "
+                         f"without it; each starts with that carried verdict in its cell, and the continuity join lists it: "
+                         + "; ".join(miss[:4]) + (" …" if len(miss) > 4 else ""))
+        if m_new:
+            parts.append(f"{len(mrows)} merged row(s) no merge rule allows — entry point, sink or class not the kept row's, "
+                         f"and no `--duplicates` pair, hop merge or group overlap joining them, or a ledger key of the "
+                         f"pre-write copy merged away; each is listed with its fix in "
+                         f".llm-sast-scanner-cache/{MERGE_REFUSAL}: apply exactly those fixes to the disposition table — a row "
+                         f"undone is a `body` row with a VULN id of its own"
+                         + (", and the pairs a line names are judged as that line says" if review_partner_gated(plan) else "")
+                         + f" — and change nothing else; the cut refuses merges "
+                         f"once a run: " + "; ".join(f"`{r_}`" for r_, _, _ in mrows[:3]) + (" …" if len(mrows) > 3 else ""))
+        return ["review batches: refused — " + " | ".join(parts) + " — nothing cut"], 2
     if extra is None and rd.is_dir():
         # the session cuts once, after part A returns: whatever reviews/ holds then — another run's batches, or review
         # files a writer wrote — is set aside, kept and never read
@@ -3332,7 +3532,9 @@ def review_write_batches(target: Path, cache: Path, plan: str, skills: Path, ext
     body = body + "".join(f"cut: {bid} {cut_at}\n" for bid in ids) + "".join(" | ".join(l) + "\n" for l in new_lines)
     (rd / "batches.md").write_text(body)
     n_rows = sum(len(v) for v in by.values())
-    return [f"review batches: {len(by)} batches, {n_rows} rows | " + ", ".join(f"{b} {len(by[b])}" for b in by)], 0
+    tail = ((f" | merges the cut refused once: {len(mrows)} still allowed by no rule — item (4) reads them" if mrows and m_once else "")
+            + (f" | {mnote}" if mnote else ""))
+    return [f"review batches: {len(by)} batches, {n_rows} rows | " + ", ".join(f"{b} {len(by[b])}" for b in by) + tail], 0
 
 
 def review_results(cache: Path, bid: str) -> Path:
@@ -3634,7 +3836,7 @@ def review_check(target: Path, cache: Path, plan: str, skills: Path) -> tuple:
     st = review_started(plan)
     names = re.findall(r"^report:\s*(" + REPORT_TOKEN + r")", plan, re.M)
     if not names:  # no `report:` row: the newest report named for a time at or after this run's start
-        cands = sorted((n.name for n in target.glob("*sast_report-*.md")), key=report_key)
+        cands = sorted((n.name for n in target.glob("*sast_report-*.md") if not n.name.endswith(".grouped.md")), key=report_key)
         names = [n for n in cands if (re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", n) or [""])[0] >= st] if st else []
         names = [n for n in names if re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", n) and re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", n).group(0) >= st]
     report = read(target / names[-1]) if names else ""
@@ -3702,15 +3904,22 @@ def main() -> int:
     ap.add_argument("--ledger-start", action="store_true", help="STEP 1: print the `ledger rows at start:` row, counted in the pre-write copy the plan's `started:` row names, and exit (0 counted; 2 no copy, a plan past STEP 1, or a copy whose ledger rows differ in number from the memory's)")
     ap.add_argument("--review-batches", action="store_true", help="STEP 3 part A: cut the rows Step 6 judges into review batches — `reviews/batches.md` and one prompt per batch under `reviews/prompts/` — print `review batches: …`, and exit")
     ap.add_argument("--review-pending", nargs="?", const="", metavar="cut", help="STEP 3: print `review: inactive | no batches | owed <n> | complete` and one `review pending: <prompt file> — <why>` line per batch still owed, and exit; `cut` also cuts the one supplementary batch of in-scope rows no batch holds")
+    ap.add_argument("--merge-identity", action="store_true", help="STEP 3, run by --review-batches before it cuts: print one `merge identity: <row> | <kept VULN id> | <fix>` line per `merged` row no line written later can allow — item (4)'s reading with no report yet — then `merge identities: <n>`, and exit")
     ap.add_argument("--review-check", action="store_true", help="convergence-loop's parallel mode, after part B: item (55) and the review coverage of its report — print the lines and exit (0 ok, 1 not)")
     ap.add_argument("--review-gate", metavar="FILE", help="a review worker's check of its file before its last line: print `review gate: ok`, or each failure, and exit (0 ok, 1 not)")
     ap.add_argument("--review-not-run", nargs=2, metavar=("BATCH", "WHY"), help="STEP 3, the session: record a batch still owed after its third start as `review not run: <batch> — <why>` in the scan plan, and exit")
     args = ap.parse_args()
-    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "needs-context", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
+    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
                        if getattr(args, n.replace("-", "_"), None) is not None and getattr(args, n.replace("-", "_"), None) is not False), None)  # `--roster 0` is a mode too
     if args.record and other_mode:
         sys.stderr.write(f"recorded: nothing — --record records a plain recheck set, and this run is {other_mode}\n")
     RECORD["on"] = bool(args.record) and not other_mode
+    if RECORD["on"] and os.environ.get("SAST_WRITER_START"):
+        # a session that starts its writer with SAST_WRITER_START set records the set itself once the writer returns: a
+        # writer's `--record` is read as the plain run the self-check asks for, and nothing enters the plan
+        sys.stderr.write("recorded: nothing — this is a writer's start (SAST_WRITER_START is set): the session records the set "
+                         "after the writer returns; the set below is a plain run\n")
+        RECORD["on"] = False
     RECORD["plan"] = Path(args.target).resolve() / ".llm-sast-scanner-cache" / "scan-plan.md"
     if args.contracts or args.prompt:
         tgt = Path(args.target).resolve()
@@ -3903,6 +4112,93 @@ def main() -> int:
         if ledger_n(read(cache_l / "project-memory.md")) != n_l:
             print("ledger-start: error — the copy the plan's `started:` row names holds a different number of ledger rows from project-memory.md now: the plan is an earlier run's, still in place, or the memory was written after the copy — write this run's scan-plan.md with its `started:` row, copy project-memory.md to `project-memory.md.pre-write-<started>`, then run this again")
             return 2
+        # the plan's `wrapper:` row is the version every later reading gates on: a row copied from an earlier plan, or none,
+        # runs this run under that version's rules (or the oldest), unseen until the end — read here, before any worker runs,
+        # against this skill's own frontmatter (the file beside this script, else the skills root)
+        own_v = frontmatter_version(Path(__file__).resolve().parent) if (Path(__file__).resolve().parent / "SKILL.md").is_file() else None
+        if own_v is None:
+            sk_l = find_skills(args.skills, args.shipped)
+            own_v = frontmatter_version(sk_l / "llm-sast-scanner-full-scan-loop") if sk_l else None
+        wr_l = re.search(r"llm-sast-scanner-full-scan-loop v(\d+\.\d+\.\d+)", row(plan_l, "wrapper:") or "")
+        if own_v and (not wr_l or wr_l.group(1) != own_v):
+            print(f"ledger-start: error — the plan's `wrapper:` row " + (f"reads v{wr_l.group(1)}" if wr_l else "is absent")
+                  + f", and this skill is v{own_v}: write `wrapper: llm-sast-scanner-full-scan-loop v{own_v}` from this skill's "
+                  "frontmatter — never a row copied from an earlier plan, since every later reading takes its rules from this "
+                  "row — then run this again")
+            return 2
+        # the `previous run residual:` row is the earlier plan's last recheck line, read from its copy: one STEP 1 copied the
+        # earlier plan's own `none` (a fresh run's) over the count. Read only where the copy makes the value certain — a
+        # copy holding a recheck line, or one with none and a residual row of its own; a missing, legacy or later copy is
+        # item (28)'s to read at the end
+        if wr_l and tuple(int(x_) for x_ in wr_l.group(1).split(".")) >= RESIDUAL_FROM and st_l:
+            cp_plan_l = read(cache_l / f"previous-run-{st_l}" / "scan-plan.md")
+            ps_l = re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", row(cp_plan_l, "started:") or "")
+            want_l = residual_of_copy(cp_plan_l, lambda t_, n_: (corrected_str(t_, n_) if row(t_, n_) is not None else None)) \
+                if (cp_plan_l and ps_l and ps_l.group(0) < st_l) else None
+            if want_l is not None:
+                have_raw = row(plan_l, "previous run residual:")
+                have_l = residual_parse(corrected_str(plan_l, "previous run residual:")) if have_raw is not None else None
+                want_txt = f"{want_l[0]}" + (f" — {', '.join(sorted(want_l[1]))}" if want_l[1] else "")
+                if not have_l or have_l[0] != want_l[0] or residual_items(have_l[1]) != want_l[1]:
+                    print(f"ledger-start: error — the plan's `previous run residual:` row "
+                          + (f"reads `{have_raw.strip()[:80]}`" if have_raw is not None else "is absent")
+                          + f", and the earlier plan's last `recheck: mismatches` line (its copy in previous-run-{st_l}/) gives "
+                          f"`previous run residual: {want_txt}`: replace the row with that line — never the earlier plan's own "
+                          "row, whose `none` means it had no earlier plan — then run this again")
+                    return 2
+        # an earlier run's worker files go into previous-run-<started>/ with the plan's copy, before this plan is written, and
+        # `stale worker files moved: <n>` counts them: one STEP 1 moved them and wrote no row. Read where item (16)'s reading
+        # finds an earlier run in the cache — at STEP 1 every worker file there is the earlier run's
+        if wr_l and tuple(int(x_) for x_ in wr_l.group(1).split(".")) >= STALE_FROM and st_l:
+            import datetime
+            try:
+                st_ts_l = datetime.datetime.strptime(st_l, "%Y-%m-%d_%H-%M-%S").timestamp()
+            except ValueError:
+                st_ts_l = None
+            older_l, old_l = earlier_run_marks(cache_l, st_l, st_ts_l)
+            left_l = sorted(q_.name for q_ in cache_l.glob("deep-*-results.md"))
+            prd_l = cache_l / f"previous-run-{st_l}"
+            if older_l or old_l or left_l or earlier_in_copy_dir(prd_l):
+                if left_l:
+                    print(f"ledger-start: error — {len(left_l)} earlier worker file(s) are still in the cache (first `{left_l[0]}`): "
+                          f"move every `deep-*-results.md` there into previous-run-{st_l}/ under its own name, write "
+                          "`stale worker files moved: <n>` with the number that directory then holds, then run this again")
+                    return 2
+                n_st = len(list(prd_l.glob("deep-*-results.md"))) if prd_l.is_dir() else 0
+                have_st = corrected(plan_l, "stale worker files moved:")
+                if have_st != n_st:
+                    print(f"ledger-start: error — the plan's `stale worker files moved:` row "
+                          + (f"reads {have_st}" if have_st is not None else "is absent")
+                          + f", and previous-run-{st_l}/ holds {n_st} earlier worker file(s): write the row "
+                          f"`stale worker files moved: {n_st}` (a row written wrong is corrected by appending ` → corrected {n_st}` "
+                          "to it), then run this again")
+                    return 2
+        # the cache is kept out of git through the repository's own .git/info/exclude (never .gitignore): in a checkout
+        # where git would list it as untracked, this command writes that line itself — a runtime whose sandbox keeps the
+        # model out of .git could never act on a request to write it — and names, on stderr, a file it cannot write; a
+        # cache tracked on purpose, a target that is no git checkout, or a cache some other rule ignores is left as it is
+        if wr_l and tuple(int(x_) for x_ in wr_l.group(1).split(".")) >= EXCLUDE_FROM:
+            import subprocess
+            tgt_l = Path(args.target).resolve()
+            git_ = lambda *a_: subprocess.run(["git", "-C", str(tgt_l), *a_], capture_output=True, text=True)
+            try:
+                in_tree = git_("rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+                tracked = bool(git_("ls-files", "--", ".llm-sast-scanner-cache").stdout.strip()) if in_tree else True
+                ignored = git_("check-ignore", "-q", ".llm-sast-scanner-cache/scan-plan.md").returncode == 0 if in_tree else True
+                gx_ = git_("rev-parse", "--git-path", "info/exclude").stdout.strip() if in_tree else ""
+            except OSError:
+                in_tree, tracked, ignored, gx_ = False, True, True, ""
+            if in_tree and not tracked and not ignored and gx_:
+                gp_ = Path(gx_) if Path(gx_).is_absolute() else tgt_l / gx_
+                try:
+                    gp_.parent.mkdir(parents=True, exist_ok=True)
+                    old_ = gp_.read_text() if gp_.exists() else ""
+                    with open(gp_, "a") as f_:
+                        f_.write(("" if not old_ or old_.endswith("\n") else "\n") + ".llm-sast-scanner-cache/\n")
+                except OSError as e_:
+                    sys.stderr.write(f"ledger-start: note — git would list `.llm-sast-scanner-cache/` as untracked and `{gx_}` "
+                                     f"could not be written here ({type(e_).__name__}): the session lists the line there "
+                                     f"(never in `.gitignore`)\n")
         print(f"ledger rows at start: {n_l}")
         return 0
     if args.partitions is not None:
@@ -4162,7 +4458,7 @@ def main() -> int:
         s = line.strip()
         if "|" not in s or re.match(r"^\|?\s*(worker record|-{2,}|:?-+:?)\s*\|", s, re.I):
             continue
-        cells = [strip_cell(c) for c in s.strip("|").split(" | ")]
+        cells = [strip_cell(c) for c in table_cells(s)]
         is_id = re.match(r"^[a-z-]+[/-]p\d+[/-]", cells[0], re.I) is not None
         if len(cells) == 7 and cells[4].lower() in DISPOSITIONS:
             table_rows.append(cells)
@@ -4177,6 +4473,9 @@ def main() -> int:
 
     worker_files = sorted(p for p in cache.glob("deep-*-results.md"))
     worker_text = {p: read(p) for p in worker_files}
+    worker_by_name: dict = {}  # a worker file by its name, the first of a name as a scan of worker_text in order finds it
+    for p_w, t_w in worker_text.items():
+        worker_by_name.setdefault(Path(p_w).name, t_w)
     file_records = sum(1 for t in worker_text.values() for l in t.splitlines() if ANY_RECORD_RX.match(l))
     malformed_headings = file_records - sum(1 for t in worker_text.values() for l in t.splitlines() if RECORD_RX.match(l))
 
@@ -4288,7 +4587,7 @@ def main() -> int:
         """The severity the worker record behind body row `i` states in its heading."""
         r_ = body_by_id.get(i)
         m_r = re.match(r"^([a-z][a-z-]*)/(p\d+)/(\S+)$", re.sub(r"[`*]", "", r_[0]).strip()) if r_ else None
-        txt_ = next((v for k_, v in worker_text.items() if m_r and Path(k_).name == f"deep-{m_r.group(1)}-{m_r.group(2)}-results.md"), "")
+        txt_ = worker_by_name.get(f"deep-{m_r.group(1)}-{m_r.group(2)}-results.md", "") if m_r else ""
         h_ = re.search(r"(?m)^(?:#+ )?\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] " + re.escape(m_r.group(3)) + r"(?![\w-])", txt_, re.I) if m_r else None
         return h_.group(1) if h_ else None
     dup_txt = [d_ + (f" — its worker record states `{rec_sev(i)}`" if rec_sev(i) else "") for d_, (i, _) in zip(dup_txt, dup_blk)]
@@ -4354,6 +4653,12 @@ def main() -> int:
                 return (e[0], e[1])
         named = ep_named(c)
         return next(iter(named)) if len(named) == 1 else c
+    ep_id_memo: dict = {}
+    ep_id_read = ep_id
+    def ep_id(cell: str):  # noqa: F811 — the same reading, once per distinct cell: a table at scale repeats its cells
+        if cell not in ep_id_memo:
+            ep_id_memo[cell] = ep_id_read(cell)
+        return ep_id_memo[cell]
     def ep_single(text: str):
         """The one list entry a worker record's `Entry point:` names, None when it names none or several — a record that
         lists seven entry points gives the cell nothing single to copy."""
@@ -4372,14 +4677,19 @@ def main() -> int:
         if not found:
             found = ep_named(c)
         return next(iter(found)) if len(found) == 1 else None
+    entry_lines_memo: dict = {}
     def record_entry(row_id: str) -> str | None:
         """The `Entry point:` line of the worker record a table row id names (`<lens>/p<n>/<VULN id>`), None when unfound."""
         m_id = re.match(r"^([a-z][a-z-]*)/(p\d+)/(\S+)$", row_id.strip())
         if not m_id:
             return None
-        txt = next((v for k_, v in worker_text.items() if Path(k_).name == f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md"), "")
+        f_n = f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md"
+        if f_n not in entry_lines_memo:  # a line that is none of these three changes nothing below: read each file once
+            entry_lines_memo[f_n] = [l for l in worker_by_name.get(f_n, "").splitlines()
+                                     if re.match(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]", l, re.I) or re.match(r"^#{1,6} ", l)
+                                     or re.match(r"^\s*(?:[-*+]\s+)?\**Entry points?\**\s*:\**\s*(.+)$", l, re.I)]
         inside = False
-        for l in txt.splitlines():
+        for l in entry_lines_memo[f_n]:
             if re.match(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]", l, re.I):
                 inside = re.search(r"(?<![\w-])" + re.escape(m_id.group(3)) + r"(?![\w-])", l) is not None
             elif inside and re.match(r"^#{1,6} ", l):
@@ -4390,6 +4700,12 @@ def main() -> int:
                 if e:
                     return e.group(1).strip()
         return None
+    record_entry_memo: dict = {}
+    record_entry_read = record_entry
+    def record_entry(row_id: str):  # noqa: F811 — the same reading once per row id (None too): the readers scan a whole file
+        if row_id not in record_entry_memo:
+            record_entry_memo[row_id] = record_entry_read(row_id)
+        return record_entry_memo[row_id]
     def record_parts(row_id: str):
         """The worker record a table row id names — its own heading, the id right after the severity tag — read to the next
         `#` or `##` heading as item (37) reads it: None when its file holds none, else (its `Flow:` line, the file's other
@@ -4398,7 +4714,7 @@ def main() -> int:
         m_id = re.match(r"^([a-z][a-z-]*)/(p\d+)/(\S+)$", row_id.strip())
         if not m_id:
             return None
-        txt = next((v for k_, v in worker_text.items() if Path(k_).name == f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md"), "")
+        txt = worker_by_name.get(f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md", "")
         id_rx = re.compile(r"(?<![\w-])" + re.escape(m_id.group(3)) + r"(?![\w-])")
         own_rx = re.compile(r"^(?:#+ )?\**\[(?:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\**\s+\**" + re.escape(m_id.group(3)) + r"(?![\w-])", re.I)
         found, inside, flow, sink, entry, others = False, False, "", None, None, []
@@ -4423,8 +4739,15 @@ def main() -> int:
             elif id_rx.search(l):
                 others.append(l)
         return (flow, "\n".join(others), sink, entry) if found else None
+    record_parts_memo: dict = {}
+    record_parts_read = record_parts
+    def record_parts(row_id: str):  # noqa: F811 — the same reading once per row id (None too): the readers scan a whole file
+        if row_id not in record_parts_memo:
+            record_parts_memo[row_id] = record_parts_read(row_id)
+        return record_parts_memo[row_id]
 
     record_also_memo: dict = {}
+    also_file_memo: dict = {}
     alias_memo: dict = {}
     scope_paths_: list = []
 
@@ -4453,23 +4776,26 @@ def main() -> int:
         if not m_id:
             record_also_memo[rid_] = []
             return []
-        txt = next((v for k_, v in worker_text.items() if Path(k_).name == f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md"), "")
+        txt = worker_by_name.get(f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md", "")
         own_rx = re.compile(r"^(?:#+ )?\**\[(?:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\**\s+\**" + re.escape(m_id.group(3)) + r"(?![\w-])", re.I)
         inside, out_, file_ = False, [], None
         # read outside fenced code, and ended by a section heading (`#`–`###`), never by a `#### Evidence` sub-heading
         # inside the record or a `# comment` in its Evidence: either once cut a record off before its `Also at:` lines.
         # Fences are paired within each record, from its heading to the next record heading, and one still open there
         # is none — as `long_text_lines` reads them — so a fence one record leaves open hides no `Also at:` line
-        lines_ = txt.splitlines()
-        heads_ = [i_ for i_, l in enumerate(lines_) if re.match(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\]", l, re.I)]
-        fenced_ = set()
-        for a_, b_ in zip([0] + heads_, heads_ + [len(lines_)]):
-            marks_ = [i_ for i_ in range(a_, b_) if FENCE_RX.match(lines_[i_])]
-            if len(marks_) % 2:
-                marks_ = marks_[:-1]
-            for x_, y_ in zip(marks_[::2], marks_[1::2]):
-                fenced_.update(range(x_, y_ + 1))
-        head_set_ = set(heads_)
+        f_key_ = f"deep-{m_id.group(1)}-{m_id.group(2)}-results.md"
+        if f_key_ not in also_file_memo:  # one file's lines, record headings and fenced lines, read once per file
+            lines_ = txt.splitlines()
+            heads_ = [i_ for i_, l in enumerate(lines_) if re.match(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\]", l, re.I)]
+            fenced_ = set()
+            for a_, b_ in zip([0] + heads_, heads_ + [len(lines_)]):
+                marks_ = [i_ for i_ in range(a_, b_) if FENCE_RX.match(lines_[i_])]
+                if len(marks_) % 2:
+                    marks_ = marks_[:-1]
+                for x_, y_ in zip(marks_[::2], marks_[1::2]):
+                    fenced_.update(range(x_, y_ + 1))
+            also_file_memo[f_key_] = (lines_, heads_, fenced_, set(heads_))
+        lines_, heads_, fenced_, head_set_ = also_file_memo[f_key_]
         for i_, l in enumerate(lines_):
             if i_ in head_set_:
                 inside = own_rx.match(l) is not None
@@ -4489,14 +4815,20 @@ def main() -> int:
         record_also_memo[rid_] = out_
         return out_
 
+    merged_by_block: dict = {}
     def block_holders(c_, skip_=None) -> list:
         """A body or promoted row's group as its block holds it — item (40)'s reading: its record's `Also at:` sinks and
         those of each record of its class merged into its block — so a group whose lead record was merged into another
         block is read where its line went; as (sink, the row whose record's line names it). `skip_`: a merged row whose
         own line is not read — the row being judged, so a record naming its own sink is no group's."""
         out_ = [(s_, c_) for s_ in record_also(c_[0])]
-        for m_r in table_rows:
-            if m_r is not skip_ and m_r[4].lower() == "merged" and (c_[6] or "") and m_r[6].upper() == c_[6].upper() and m_r[3] == c_[3]:
+        if not merged_by_block:
+            for m_r in table_rows:  # the table's merged rows by (block, class), in table order — the table never changes
+                if m_r[4].lower() == "merged":
+                    merged_by_block.setdefault((m_r[6].upper(), m_r[3]), []).append(m_r)
+            merged_by_block[None] = []  # built, even for a table with no merged row
+        for m_r in (merged_by_block.get((c_[6].upper(), c_[3]), []) if (c_[6] or "") else []):
+            if m_r is not skip_:
                 out_ += [(s_, m_r) for s_ in record_also(m_r[0])]
         return out_
 
@@ -4623,9 +4955,15 @@ def main() -> int:
     def record_sev(row_id: str):
         """The severity the worker record a row id names states in its heading — the one Step 6 saw."""
         m_r = re.match(r"^([a-z][a-z-]*)/(p\d+)/(\S+)$", re.sub(r"[`*]", "", row_id).strip())
-        txt_ = next((v for k_, v in worker_text.items() if m_r and Path(k_).name == f"deep-{m_r.group(1)}-{m_r.group(2)}-results.md"), "")
+        txt_ = worker_by_name.get(f"deep-{m_r.group(1)}-{m_r.group(2)}-results.md", "") if m_r else ""
         h_ = re.search(r"(?m)^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\** " + re.escape(m_r.group(3)) + r"(?![\w-])", txt_, re.I) if m_r else None
         return h_.group(1).upper() if h_ else None
+    record_sev_memo: dict = {}
+    record_sev_read = record_sev
+    def record_sev(row_id: str):  # noqa: F811 — the same reading once per row id (None too): the readers scan a whole file
+        if row_id not in record_sev_memo:
+            record_sev_memo[row_id] = record_sev_read(row_id)
+        return record_sev_memo[row_id]
     sev_rank = lambda c_: SEV_RANK.get(record_sev(c_[0]) or "", 0)
 
     def ep_of(c_):
@@ -4856,89 +5194,195 @@ def main() -> int:
         at_x_ = {id(m_) for m_ in table_rows if m_[4].lower() == "merged" and canon(rel(m_[2])) == sx_}
         return sx_ in {canon(rel(s_)) for s_, h_ in block_holders(y_) if id(h_) not in at_x_}
     bad_merge, merge_fix, hop_merges = 0, [], 0
+    partner_gate = review_partner_gated(plan)
+    partner_merges = 0
+    partner_wait, cut4_rows, bad4_rows = [], set(), set()  # rows joining through a partner, read last; rows the cut refuses; rows read wrong
+    by_file4: dict = {}  # the body and merged rows of each sink file: a pair `--duplicates` lists sits in one file
+    for x_ in table_rows:
+        if x_[4].lower() in ("body", "merged"):
+            by_file4.setdefault(file_line(x_)[0], []).append(x_)
+
+    def partner_into(c_, t_):
+        """A row `x_` merged into `t_`'s block, its own merge a pair `--duplicates` lists with `t_` (or one entry point, sink
+        and class with it), that `c_` pairs with: the partner through which `c_` may join that block — or None."""
+        for x_ in by_file4.get(file_line(c_)[0], []):
+            if x_ is c_ or x_[4].lower() != "merged" or x_[6].upper() != t_[6].upper():
+                continue
+            if not ((ep_id(x_[1]), canon(rel(x_[2])), x_[3]) == (ep_id(t_[1]), canon(rel(t_[2])), t_[3]) or dup_pair(x_, t_)):
+                continue
+            if dup_pair(c_, x_):
+                return x_
+        return None
+
+    def pairs_named(c_):
+        """The pairs `--duplicates` lists for row `c_`, as part A reads them after its merge is undone."""
+        out_ = []
+        for x_ in by_file4.get(file_line(c_)[0], []):
+            if x_ is not c_ and dup_pair(c_, x_):
+                out_.append(f"`{c_[0]} / {x_[0]}` ({x_[6] if x_[4].lower() == 'body' else 'merged into ' + x_[6]})")
+        return out_
+    own_by_key: dict = {}  # each body row's (entry point, sink, class), the first body row holding it — read once, not per merge
+    for b_ in body_rows:
+        own_by_key.setdefault((ep_id(b_[1]), canon(rel(b_[2])), b_[3]), b_[6])
+    # (row, kept VULN id, fix) of each merge no line written later can allow — two list entries, a group overlap turned
+    # the wrong way, or keys apart with no `--duplicates` pair, hop merge or group overlap joining them: what the cut refuses
+    merge_cut = []
+    ledger_cut = review_ledger_gated(plan)
     ek_txt = lambda k_: f"{k_[0]}:{k_[1]}" + (f" {k_[2]}" if len(k_) > 2 else "")  # an entry key, its name when its line holds two
     for c in merged_rows:
-        t = body_by_id.get(c[6].upper())
-        kind4 = None
-        if t and (ep_id(t[1]), canon(rel(t[2])), t[3]) == (ep_id(c[1]), canon(rel(c[2])), c[3]):
-            # the cells agree; the records must too: two list entries are two findings, a cell rewritten to match or not
-            es_c, es_t = ep_strict(ep_of(c)), ep_strict(ep_of(t))
-            if es_c and es_t and es_c != es_t:
-                bad_merge += 1
-                merge_fix.append(f"`{c[0]}`'s record names the entry `{ek_txt(es_c)}` and the kept `{t[0]}`'s `{ek_txt(es_t)}` — two list entries are two findings: undo `{c[0]}` into its own body block and table row, its cell its record's entry point")
-            elif not (es_c and es_t):
-                # records naming their entry points by route, not `file:line`: routes that each name one list entry, those
-                # entries none in common, are two entry points (`GET /graphql` and `POST /graphql` of one line); a route no
-                # entry holds, or words alone, decide nothing here
-                kc4, kt4 = route_keys(ep_of(c)), route_keys(ep_of(t))
-                if kc4 and kt4 and not (kc4 & kt4):
+        b0_, m0_ = bad_merge, len(merge_cut)
+        try:
+            t = body_by_id.get(c[6].upper())
+            kind4 = None
+            if t and (ep_id(t[1]), canon(rel(t[2])), t[3]) == (ep_id(c[1]), canon(rel(c[2])), c[3]):
+                # the cells agree; the records must too: two list entries are two findings, a cell rewritten to match or not
+                es_c, es_t = ep_strict(ep_of(c)), ep_strict(ep_of(t))
+                if es_c and es_t and es_c != es_t:
                     bad_merge += 1
-                    merge_fix.append(f"`{c[0]}`'s record and the kept `{t[0]}`'s name two entry points, "
-                                     f"`{', '.join(sorted(routes_all(ep_of(c))))}` and `{', '.join(sorted(routes_all(ep_of(t))))}` — two entry points "
-                                     f"are two findings: undo `{c[0]}` into its own body block and table row, its cell its record's entry point")
-            continue
-        if t and (ep_id(t[1]), canon(rel(t[2])), t[3]) != (ep_id(c[1]), canon(rel(c[2])), c[3]):
-            # a duplicate the writer judged: its `duplicate candidate:` line reads `merged into` the kept row, and a merge
-            # across keys also keeps both classes visible, merges the lower severity and never a ledger key of the copy
-            kind4 = dup_pair(c, t)
-            if kind4 in ("entry", "same") and answered_into(c, t) and sev_rank(c) <= sev_rank(t):
+                    merge_fix.append(f"`{c[0]}`'s record names the entry `{ek_txt(es_c)}` and the kept `{t[0]}`'s `{ek_txt(es_t)}` — two list entries are two findings: undo `{c[0]}` into its own body block and table row, its cell its record's entry point")
+                    merge_cut.append((c[0], c[6], merge_fix[-1]))
+                elif not (es_c and es_t):
+                    # records naming their entry points by route, not `file:line`: routes that each name one list entry, those
+                    # entries none in common, are two entry points (`GET /graphql` and `POST /graphql` of one line); a route no
+                    # entry holds, or words alone, decide nothing here
+                    kc4, kt4 = route_keys(ep_of(c)), route_keys(ep_of(t))
+                    if kc4 and kt4 and not (kc4 & kt4):
+                        bad_merge += 1
+                        merge_fix.append(f"`{c[0]}`'s record and the kept `{t[0]}`'s name two entry points, "
+                                         f"`{', '.join(sorted(routes_all(ep_of(c))))}` and `{', '.join(sorted(routes_all(ep_of(t))))}` — two entry points "
+                                         f"are two findings: undo `{c[0]}` into its own body block and table row, its cell its record's entry point")
+                        merge_cut.append((c[0], c[6], merge_fix[-1]))
                 continue
-            if kind4 == "near" and answered_into(c, t) and not xmerge_why(c, t):
-                continue
-            # a group overlap: two records of one missing check at one class and entry point, one's sink on the other's
-            # `Also at:` line — item (48) asks for this merge, and a block cannot leave its record's `Also at:` line
-            if group_merge(c, t):
-                continue  # merged into the block that holds the group's line, the one way a group overlap is merged
-            if group_overlap(c, t):
-                # the other way round: the group's line would leave the report, or stand only as a Flow hop
+            if t and (ep_id(t[1]), canon(rel(t[2])), t[3]) != (ep_id(c[1]), canon(rel(c[2])), c[3]):
+                # a duplicate the writer judged: its `duplicate candidate:` line reads `merged into` the kept row, and a merge
+                # across keys also keeps both classes visible, merges the lower severity and never a ledger key of the copy
+                kind4 = dup_pair(c, t)
+                if kind4 == "near" and ledger_cut and corrected_key(c[3], c[2]) in copy_keys48 and not group_overlap(c, t):
+                    # a ledger key of the pre-write copy is never merged away: no line written later allows this merge, so the
+                    # cut refuses it — undone into its own body row, the pair answered `linked` (item 48 reads that line); a group
+                    # overlap is read from the records, as the cut reads it before any report exists, and left to its own rule
+                    merge_cut.append((c[0], c[6], f"undo `{c[0]}` into its own body block and table row — its key `{c[3]}|{sink_of(c)}` "
+                                      f"is a ledger row of the pre-write copy, which no merge removes — and write its pair's line "
+                                      f"`duplicate candidate: {c[0]} / {t[0]} — linked`, replacing any `merged into` line for the pair"))
+                if kind4 in ("entry", "same") and answered_into(c, t) and sev_rank(c) <= sev_rank(t):
+                    continue
+                if kind4 == "near" and answered_into(c, t) and not xmerge_why(c, t):
+                    continue
+                # a group overlap: two records of one missing check at one class and entry point, one's sink on the other's
+                # `Also at:` line — item (48) asks for this merge, and a block cannot leave its record's `Also at:` line
+                if group_merge(c, t):
+                    continue  # merged into the block that holds the group's line, the one way a group overlap is merged
+                if group_overlap(c, t):
+                    # the other way round: the group's line would leave the report, or stand only as a Flow hop
+                    bad_merge += 1
+                    merge_fix.append(f"`{c[0]}` and `{t[0]}` are a group overlap merged the wrong way round — turn the merge round: `{t[0]}`, whose sink stands on the group's `Also at:` line, is the one merged, into the block that holds that line, which reads at the highest severity among its lines")
+                    merge_cut.append((c[0], c[6], merge_fix[-1]))
+                    continue
+            if t and kind4 is None and (ep_id(t[1]), canon(rel(t[2])), t[3]) != (ep_id(c[1]), canon(rel(c[2])), c[3]) and hop_pair(c, t):
+                # a hop merge: one entry point's records of one missing check at two points of one data path, declared on a
+                # `duplicate candidate:` line, the lower worker severity merged and the kept block's `Also:` line naming it — read
+                # after the group overlaps, so a group merged the wrong way round stays that
+                why_h = hop_why(c, t)
+                if answered_into(c, t) and not why_h:
+                    hop_merges += 1
+                    continue
+                if ledger_cut and corrected_key(c[3], c[2]) in copy_keys48:
+                    # no hop merge merges a ledger key of the pre-write copy, and a hop pair is never `linked`
+                    merge_cut.append((c[0], c[6], f"undo `{c[0]}` into its own body block and table row and drop the pair's "
+                                      f"`duplicate candidate:` line — its key `{c[3]}|{sink_of(c)}` is a ledger row of the pre-write "
+                                      f"copy, which no hop merge merges, and a hop pair is never `linked`"))
                 bad_merge += 1
-                merge_fix.append(f"`{c[0]}` and `{t[0]}` are a group overlap merged the wrong way round — turn the merge round: `{t[0]}`, whose sink stands on the group's `Also at:` line, is the one merged, into the block that holds that line, which reads at the highest severity among its lines")
+                hop_s = sink_of(c) if sink_of(c) in flow_hops(t) else sink_of(t)
+                n_l = len(ans48.get(frozenset({wr_id(c), wr_id(t)}), []))
+                if answered_into(c, t):
+                    merge_fix.append(f"`{c[0]}` is merged into `{c[6]}` as a hop merge, but {why_h}")
+                else:
+                    merge_fix.append((f"`{c[0]}` and `{t[0]}` hold {n_l} `duplicate candidate:` lines — one line answers a pair, "
+                                      f"`merged into {c[6]}`" if n_l > 1 else
+                                      f"`{c[0]}` and `{t[0]}` name one entry point and `{hop_s}` is a hop on the other's `Flow:` line — a hop merge "
+                                      f"stands as the writer's judgement: write `duplicate candidate: {c[0]} / {t[0]} — merged into {c[6]}` when "
+                                      f"both records name one missing check on that path, else undo `{c[0]}` into its own body block and table row")
+                                     + (f"; the merge also needs: {why_h}" if why_h else ""))
                 continue
-        if t and kind4 is None and (ep_id(t[1]), canon(rel(t[2])), t[3]) != (ep_id(c[1]), canon(rel(c[2])), c[3]) and hop_pair(c, t):
-            # a hop merge: one entry point's records of one missing check at two points of one data path, declared on a
-            # `duplicate candidate:` line, the lower worker severity merged and the kept block's `Also:` line naming it — read
-            # after the group overlaps, so a group merged the wrong way round stays that
-            why_h = hop_why(c, t)
-            if answered_into(c, t) and not why_h:
-                hop_merges += 1
+            x_p = partner_into(c, t) if (partner_gate and t and kind4 is None) else None
+            if x_p is not None:
+                # one finding over three records: `c` pairs with `x_p`, which is merged into `t`'s block along its own pair — `c`
+                # joins that block as any merge does (the kept block's `Also:` line, the lower worker severity merged, never a
+                # ledger key of the copy); the pair `c / x_p`, both rows in one block, the table answers
+                if ledger_cut and corrected_key(c[3], c[2]) in copy_keys48:
+                    merge_cut.append((c[0], c[6], f"undo `{c[0]}` into its own body block and table row — its key `{c[3]}|{sink_of(c)}` "
+                                      f"is a ledger row of the pre-write copy, which no merge removes — and write its pair's line "
+                                      f"`duplicate candidate: {c[0]} / {x_p[0]} — linked`, replacing any `merged into` line for the pair"))
+                    bad_merge += 1
+                    merge_fix.append(merge_cut[-1][2])
+                    continue
+                # read after every row's own merge: a partner whose own merge is refused or bad takes this row with it
+                partner_wait.append((c, x_p, t, [w_ for w_ in (xmerge_why(c, t) or "").split("; ") if w_]))
                 continue
+            if not t or (ep_id(t[1]), canon(rel(t[2])), t[3]) != (ep_id(c[1]), canon(rel(c[2])), c[3]):  # one sink, whichever line form each row cites
+                bad_merge += 1
+                if t and kind4 and answered_into(c, t):
+                    # judged a duplicate, recorded so, and short of what the merge needs
+                    why4 = xmerge_why(c, t) if kind4 == "near" else (f"its worker record is {record_sev(c[0])} and the kept one {record_sev(t[0])} — the lower severity is the one merged" if sev_rank(c) > sev_rank(t) else None)
+                    merge_fix.append(f"`{c[0]}` is merged into `{c[6]}` as a duplicate, but {why4}")
+                    continue
+                dup_note4 = " — then judge the pair from `python3 .llm-sast-scanner-cache/recheck.py --duplicates`, never writing a line for a merge nobody judged" if t and kind4 else ""
+                own_blk = block_id.get(c[6].upper()) if not t else None
+                wr_line = re.search(r"^\**Worker record:\**\s*`?([^`\s]+)", own_blk or "", re.M)
+                if own_blk and wr_line and wr_line.group(1).upper() == c[0].upper():
+                    # the block this row points at is the row's own: the record is a body record, not a merge
+                    merge_fix.append(f"`{c[0]}` points at `{c[6]}`, its own body block, which no `body` row carries — its disposition is `body`")
+                    continue
+                rec_ep = record_entry(c[0])
+                rec_one = ep_single(rec_ep) if rec_ep else None
+                if rec_one and rec_one != ep_id(c[1]):
+                    # the cell, not the merge, is what differs: the row copies its worker record
+                    merge_fix.append(f"the entry-point cell of `{c[0]}` differs from its worker record's `Entry point:` ({rec_ep[:80]}) — copy the record's entry point into the cell, then read the merge again")
+                    if t and not kind4:  # a `--duplicates` pair is the writer's to judge, later; a kept row unread, the table's to fix
+                        merge_cut.append((c[0], c[6], merge_fix[-1]))
+                    continue
+                own = own_by_key.get((ep_id(c[1]), canon(rel(c[2])), c[3]))
+                named_p = pairs_named(c) if (partner_gate and t and not kind4 and not own) else []
+                merge_fix.append((f"point `{c[0]}` at `{own}`, the body row with its own entry point, sink and class" if own else f"undo `{c[0]}` into its own body block and table row") + dup_note4
+                                 + (" — then judge, in the same start, the pairs `--duplicates` lists for it: " + ", ".join(named_p[:6])
+                                    + (f" and {len(named_p) - 6} more" if len(named_p) > 6 else "")
+                                    + ": a pair whose two records name one absent check on one data path from one entry point is merged — "
+                                    "the lower worker severity merged into the other's block, or into the block that other row is merged "
+                                    "into — and any other leaves the row `body`" if named_p else ""))
+                if t and not kind4:  # a kept row the table does not hold (an unparsed row reads as missing) is item (4)'s, at the end
+                    merge_cut.append((c[0], c[6], merge_fix[-1]))
+        finally:
+            if len(merge_cut) > m0_:
+                cut4_rows.add(c[0])  # a merge the cut refuses: no partner for another row at the cut
+            if bad_merge > b0_:
+                bad4_rows.add(c[0])  # a merge read wrong at the end: no partner for another row until it is set right
+    for c, x_p, t, why_p in partner_wait:
+        if x_p[0] in cut4_rows:
             bad_merge += 1
-            hop_s = sink_of(c) if sink_of(c) in flow_hops(t) else sink_of(t)
-            n_l = len(ans48.get(frozenset({wr_id(c), wr_id(t)}), []))
-            if answered_into(c, t):
-                merge_fix.append(f"`{c[0]}` is merged into `{c[6]}` as a hop merge, but {why_h}")
-            else:
-                merge_fix.append((f"`{c[0]}` and `{t[0]}` hold {n_l} `duplicate candidate:` lines — one line answers a pair, "
-                                  f"`merged into {c[6]}`" if n_l > 1 else
-                                  f"`{c[0]}` and `{t[0]}` name one entry point and `{hop_s}` is a hop on the other's `Flow:` line — a hop merge "
-                                  f"stands as the writer's judgement: write `duplicate candidate: {c[0]} / {t[0]} — merged into {c[6]}` when "
-                                  f"both records name one missing check on that path, else undo `{c[0]}` into its own body block and table row")
-                                 + (f"; the merge also needs: {why_h}" if why_h else ""))
-            continue
-        if not t or (ep_id(t[1]), canon(rel(t[2])), t[3]) != (ep_id(c[1]), canon(rel(c[2])), c[3]):  # one sink, whichever line form each row cites
+            merge_fix.append(f"undo `{c[0]}` into its own body block and table row — it joins `{c[6]}` through its pair partner "
+                             f"`{x_p[0]}`, whose own merge into `{c[6]}` is refused too — then judge the pairs `--duplicates` "
+                             f"lists for it as any pair")
+            merge_cut.append((c[0], c[6], merge_fix[-1]))
+        elif x_p[0] in bad4_rows:
             bad_merge += 1
-            if t and kind4 and answered_into(c, t):
-                # judged a duplicate, recorded so, and short of what the merge needs
-                why4 = xmerge_why(c, t) if kind4 == "near" else (f"its worker record is {record_sev(c[0])} and the kept one {record_sev(t[0])} — the lower severity is the one merged" if sev_rank(c) > sev_rank(t) else None)
-                merge_fix.append(f"`{c[0]}` is merged into `{c[6]}` as a duplicate, but {why4}")
-                continue
-            dup_note4 = " — then judge the pair from `python3 .llm-sast-scanner-cache/recheck.py --duplicates`, never writing a line for a merge nobody judged" if t and kind4 else ""
-            own_blk = block_id.get(c[6].upper()) if not t else None
-            wr_line = re.search(r"^\**Worker record:\**\s*`?([^`\s]+)", own_blk or "", re.M)
-            if own_blk and wr_line and wr_line.group(1).upper() == c[0].upper():
-                # the block this row points at is the row's own: the record is a body record, not a merge
-                merge_fix.append(f"`{c[0]}` points at `{c[6]}`, its own body block, which no `body` row carries — its disposition is `body`")
-                continue
-            rec_ep = record_entry(c[0])
-            rec_one = ep_single(rec_ep) if rec_ep else None
-            if rec_one and rec_one != ep_id(c[1]):
-                # the cell, not the merge, is what differs: the row copies its worker record
-                merge_fix.append(f"the entry-point cell of `{c[0]}` differs from its worker record's `Entry point:` ({rec_ep[:80]}) — copy the record's entry point into the cell, then read the merge again")
-                continue
-            own = next((b[6] for b in body_rows if (ep_id(b[1]), canon(rel(b[2])), b[3]) == (ep_id(c[1]), canon(rel(c[2])), c[3])), None)
-            merge_fix.append((f"point `{c[0]}` at `{own}`, the body row with its own entry point, sink and class" if own else f"undo `{c[0]}` into its own body block and table row") + dup_note4)
+            merge_fix.append(f"`{c[0]}` joins `{c[6]}` through its pair partner `{x_p[0]}`, whose own merge reads wrong — set that "
+                             f"merge right and this one reads with it, else undo `{c[0]}` into its own body block and table row")
+        elif why_p:
+            bad_merge += 1
+            merge_fix.append(f"`{c[0]}` is merged into `{c[6]}`, the block its pair partner `{x_p[0]}` is merged into, but " + "; ".join(why_p))
+        else:
+            partner_merges += 1
+    seen_cut = set()  # one line per row: the first reason found stands (a ledger key's undo before any other turn)
+    merge_cut = [x_ for x_ in merge_cut if not (x_[0] in seen_cut or seen_cut.add(x_[0]))]
+    if getattr(args, "merge_identity", False):
+        # the session's cut reads these before it cuts: a merge no line written later can allow is part A's to undo
+        for r_, v_, f_ in merge_cut:
+            print(f"merge identity: {r_} | {v_} | {' '.join(f_.split())}")
+        print(f"merge table: malformed rows {malformed}")
+        print(f"merge identities: {len(merge_cut)}")
+        return 0
     emit("merges with a different entry point", f"{bad_merge} (of {len(merged_rows)} merged rows; table rows {len(table_rows)} | malformed rows {malformed})"
-         + (f" | hop merges {hop_merges}" if hop_merges else ""), None, bad_merge == 0 and malformed == 0,
+         + (f" | hop merges {hop_merges}" if hop_merges else "") + (f" | through a pair partner {partner_merges}" if partner_merges else ""), None, bad_merge == 0 and malformed == 0,
          "; ".join([x for x in ("; ".join(merge_fix[:6]) + (" …" if len(merge_fix) > 6 else "") + (", then re-count the histogram, the close-out and the ledger from what is written" if any(m.startswith("undo") for m in merge_fix) else ""),
                               "rewrite each malformed row as seven cells whose fifth is a disposition word" if malformed else "") if x]))
 
@@ -5028,7 +5472,9 @@ def main() -> int:
         got_ = ans48.get(pair_, [])
         ids_ = f"{a_[0]} / {b_[0]}"
         if len(got_) != 1:
-            unans_l.append(f"`{ids_}` ({kind_}: {a_[6]} {a_[3]} at {sink_of(a_)}; {b_[6]} {b_[3]} at {sink_of(b_)})" + (f" — {len(got_)} lines" if got_ else ""))
+            # a merged row has no VULN id of its own: it reads as the block it is merged into, as `--duplicates` lists it
+            vid_ = lambda x_: x_[6] if x_[4].lower() != "merged" else f"merged into {x_[6]}"
+            unans_l.append(f"`{ids_}` ({kind_}: {vid_(a_)} {a_[3]} at {sink_of(a_)}; {vid_(b_)} {b_[3]} at {sink_of(b_)})" + (f" — {len(got_)} lines" if got_ else ""))
             continue
         ans_ = got_[0]
         into_ = re.match(r"(?i)merged into\s+`?(vuln-[\w-]*\d)", ans_)
@@ -5076,7 +5522,13 @@ def main() -> int:
             if why_l:
                 bad48.append(f"`{ids_}` reads `linked`, but " + "; ".join(why_l))
         else:
-            bad48.append(f"`{ids_}` reads `{ans_[:40]}` — `merged into <VULN id>`, `distinct: <what differs>` or `linked`")
+            one_in_ = next((x_ for x_, y_ in ((a_, b_), (b_, a_)) if x_[4].lower() == "merged" and y_[4].lower() == "body"
+                            and x_[6].upper() != y_[6].upper()), None) if review_partner_gated(plan) else None
+            other_ = (b_ if one_in_ is a_ else a_) if one_in_ is not None else None
+            bad48.append(f"`{ids_}` reads `{ans_[:40]}` — `merged into <VULN id>`, `distinct: <what differs>` or `linked`"
+                         + (f"; one finding, `{other_[0]}` joins `{one_in_[6]}`, the block `{one_in_[0]}` is merged into — its row "
+                            f"`merged` into `{one_in_[6]}`, that block's `Also:` line naming it, the lower worker severity merged — "
+                            f"and the pair, both rows in one block, needs no line" if one_in_ is not None else ""))
     # a line on a pair the table answers agrees with it or is wrong; a line on no pair is a stray
     for pair_, (kind_, a_, b_) in skip48.items():
         for ans_ in ans48.get(pair_, []):
@@ -5126,7 +5578,7 @@ def main() -> int:
                      "check on the same data path from one entry point, else `distinct: <the two entry points, checks, parameters or guards "
                      "its own records name>`: " + ", ".join(f"`{i_}`" for _, i_, _ in v_[:6]) + (f" … and {len(v_) - 6} more" if len(v_) > 6 else ""))
     if unans_l:
-        bad48.append(f"{len(unans_l)} pair(s) have no one `duplicate candidate:` line — judge each from its two records: one finding only when both name the same absent check on the same data path from one entry point, the lower severity then `merged into` the other's VULN id (the kept block's last line `Also: <class> — <worker record> at <sink>` when class or sink differ), never merging away a ledger key of the pre-write copy (then `linked`, both blocks naming each other on `Also:` lines), else `distinct: <what differs>`; `python3 .llm-sast-scanner-cache/recheck.py --duplicates` lists every pair with its ledger keys: "
+        bad48.append(f"{len(unans_l)} pair(s) have no one `duplicate candidate:` line — judge each from its two records: one finding only when both name the same absent check on the same data path from one entry point, the lower severity then `merged into` the other's VULN id (the kept block's last line `Also: <class> — <worker record> at <sink>` when class or sink differ), never merging away a ledger key of the pre-write copy (then `linked`, both blocks naming each other on `Also:` lines), else `distinct: <what differs>`; a row already `merged` into a block has no VULN id of its own — the other row goes into that block only as its own merge with that block's row (a pair `--duplicates` lists, a hop merge or a group overlap, written on that pair's own line), and only then does this pair's line read `merged into` that block's id; `python3 .llm-sast-scanner-cache/recheck.py --duplicates` lists every pair with its ledger keys: "
                      + ", ".join(unans_l[:10]) + (f" … and {len(unans_l) - 10} more" if len(unans_l) > 10 else ""))
     if stray48:
         bad48.append(f"`duplicate candidate:` lines at {', '.join('`' + x_ + '`' for x_ in stray48[:3])} — no pair: a line is written only for a pair `--duplicates` lists, or for a hop merge the table makes (the Duplicates rule)")
@@ -5474,9 +5926,26 @@ def main() -> int:
                 e_l = re.search(r"^\s*(?:[-*+]\s+)?\**Entry point\**:\**\s*(.+)$", blk_, re.M | re.I)
                 out_.append(rc_read(blk_) + ((e_l.group(1).strip() if e_l else None), blk_))
         return out_
+    rc_lines_memo: dict = {}
     def rc_id_lines(pth_: Path, vid: str) -> str:
-        # the lines naming the id outside its heading: a disposition list naming the record's entry points
-        return "\n".join(l_ for l_ in worker_text.get(pth_, "").splitlines() if not ANY_RECORD_RX.match(l_) and re.search(r"(?<![A-Za-z0-9-])" + re.escape(vid) + r"(?![A-Za-z0-9-])", l_, re.I))
+        # the lines naming the id outside its heading: a disposition list naming the record's entry points. A file's
+        # non-heading lines are indexed once by their ASCII tokens to narrow which lines the regex reads — every line a
+        # match could stand on is read (a line holding any non-ASCII character always is), and the regex decides
+        if pth_ not in rc_lines_memo:
+            ls_ = [l_ for l_ in worker_text.get(pth_, "").splitlines() if not ANY_RECORD_RX.match(l_)]
+            ix_: dict = {}
+            wide_ = []
+            for i_, l_ in enumerate(ls_):
+                if not l_.isascii():
+                    wide_.append(i_)
+                    continue
+                for tk_ in set(re.findall(r"[A-Za-z0-9-]+", l_.upper())):
+                    ix_.setdefault(tk_, []).append(i_)
+            rc_lines_memo[pth_] = (ls_, ix_, wide_)
+        ls_, ix_, wide_ = rc_lines_memo[pth_]
+        rx_ = re.compile(r"(?<![A-Za-z0-9-])" + re.escape(vid) + r"(?![A-Za-z0-9-])", re.I)
+        cand_ = sorted(set(ix_.get(vid.upper(), [])) | set(wide_)) if re.fullmatch(r"[A-Za-z0-9-]+", vid) else range(len(ls_))
+        return "\n".join(ls_[i_] for i_ in cand_ if rx_.search(ls_[i_]))
     def rc_meets(sink_cell: str, cls_cell: str | None, rec) -> bool:
         m_c = re.search(r"([^\s|:,;()]+):(\d+)", re.sub(r"[`*]", "", sink_cell or ""))
         stem_named = any(k_ in stems for k_ in rec[1])
@@ -5718,32 +6187,7 @@ def main() -> int:
     except ValueError:
         st_ts16 = None
     STAMP16 = r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}"
-    older_ = set()  # the stamps of earlier runs that dispatched: their at-dispatch copies, their previous-run directories
-    try:
-        cache_items = list(cache.iterdir()) if cache.is_dir() else []
-    except OSError:
-        cache_items = []
-    for q_ in cache_items:
-        m_ = re.match(r"^(scan-plan\.md\.at-dispatch-|previous-run-)(" + STAMP16 + r")$", q_.name)
-        if not (m_ and started and m_.group(2) < started):
-            continue
-        try:
-            if m_.group(1).startswith("scan-plan") and q_.is_file():
-                older_.add(m_.group(2))
-            elif m_.group(1) == "previous-run-" and q_.is_dir() and (any(q_.glob("deep-*-results.md")) or "workers dispatched:" in read(q_ / "scan-plan.md")):
-                older_.add(m_.group(2))  # a directory holding an earlier run's workers or dispatched plan — a plan alone is a STEP 1 begun again
-        except OSError:
-            continue
-    # an earlier run's working files still older than this run's start: its worker files, prompts and tables
-    old_files = []
-    try:
-        cands_ = list(cache.glob("deep-*-results.md")) + list((cache / "prompts").glob("*.md")) + [cache / n_ for n_ in ("disposition-table.md", "handoff-table.md", "writer-prompt.md", "repair-prompt.md")]
-    except OSError:
-        cands_ = []
-    for q_ in cands_:
-        mt_ = mtime_of(q_)
-        if mt_ is not None and st_ts16 is not None and mt_ < st_ts16:
-            old_files.append(q_)
+    older_, old_files = earlier_run_marks(cache, started, st_ts16)
     prior_run = bool(older_ or old_files)  # the cache is an earlier run's, kept: deleting it for a fresh run leaves none of these
     prev_stamp = max(older_) if older_ else None
     # what that run left, in order: its plan's last recomputed `recheck: ledger rows after` (the copy STEP 1 kept); the newest
@@ -6100,9 +6544,33 @@ def main() -> int:
             + " — a dispatch line is written as its subagent starts, its time a `date` output read then")
     comp_hint = ("; ".join(late_c + early_s) + " — a wave's `complete` time is a `date +%Y-%m-%d_%H-%M-%S` output read once its last file ends with its sentinel (the time `--roster <k>` prints then)") if (late_c or early_s) else ""
     hint_25 = "; ".join(x for x in (comp_hint, "; ".join(disp_msgs)) if x)
-    emit("wave rosters", f"{matching}/{len(rosters) if rosters else 'absent'} waves match | over cap {over_cap} | dispatch groups {len(waves_sorted)} sized {','.join(str(len(w)) for w in waves_sorted)}" + timing_txt + set_txt25, None,
-         roster_ok and not late_c and not early_s and not disp_msgs,
-         (hint_25 + "; a STEP 2 line, left as it stands by the writer and named in its final message") if hint_25 else None)
+    pool25 = plan_pool(plan)
+    if pool25 is not None:
+        # a session that starts its workers through a bounded pool — at most P at once, the next as one ends — writes no
+        # waves: its first-attempt dispatch lines are read against the cut instead, every pair of it started once and
+        # none outside it; the rosters, if STEP 1 wrote them, plan nothing, and the dispatch-time checks above still hold
+        first_p = set(earliest)
+        two_p = sorted(pr for pr, n_ in Counter(pr for pr, _, tl in dispatch if "(re-run:" not in tl).items() if n_ > 1)
+        rr_p = sum(1 for _, _, tl in dispatch if "(re-run:" in tl)
+        miss_p = sorted(exp25 - first_p) if exp25 is not None else []
+        out_p = sorted(first_p - exp25) if exp25 is not None else []
+        wd_m = re.search(r"^workers dispatched: (\d+)", plan, re.M)
+        wd_p = int(wd_m.group(1)) if wd_m else None
+        pool_ok = exp25 is not None and not miss_p and not out_p and not two_p and wd_p == len(exp25)
+        fix_p = "; ".join(x for x in (
+            f"not started: {_few(miss_p)}" if miss_p else "",
+            f"no pair of the cut: {_few(out_p)}" if out_p else "",
+            f"two first attempts: {_few(two_p)} — a later start is a re-run, its line ending `(re-run: <reason>)`" if two_p else "",
+            (f"`workers dispatched: {wd_p}` against the cut's {len(exp25)} ({desc25})" if exp25 is not None else "no `partition count:` row to read the cut from")
+            if not (exp25 is not None and wd_p == len(exp25)) else "",
+            "; ".join(disp_msgs)) if x)
+        emit("wave rosters", f"pool of at most {pool25} | first attempts {len(first_p)} of the cut's {len(exp25) if exp25 is not None else '?'}"
+             f" | not started {len(miss_p)} | outside the cut {len(out_p)} | two first attempts {len(two_p)} | re-runs {rr_p}" + timing_txt, None,
+             pool_ok and not disp_msgs, (fix_p + "; a STEP 2 line, left as it stands by the writer and named in its final message") if fix_p else None)
+    else:
+        emit("wave rosters", f"{matching}/{len(rosters) if rosters else 'absent'} waves match | over cap {over_cap} | dispatch groups {len(waves_sorted)} sized {','.join(str(len(w)) for w in waves_sorted)}" + timing_txt + set_txt25, None,
+             roster_ok and not late_c and not early_s and not disp_msgs,
+             (hint_25 + "; a STEP 2 line, left as it stands by the writer and named in its final message") if hint_25 else None)
     # the appendix's `dispatch lines late:` is the writer's line, counted from the plan as above
     emit("dispatch lines late", f"{late_pos} beneath their wave lines, {late_win} by start times" if win_ok and late_pos != late_win else str(late_pos),
          str(stated_late[0]) if stated_late else "absent", late_ok,
@@ -6151,7 +6619,7 @@ def main() -> int:
                     continue
                 if i == 0:
                     s = re.sub(r"^#+ ", "", s)
-                    s = re.sub(r"VULN-[A-Za-z0-9-]*\d", "VULN-#", s, count=1)
+                    s = re.sub(VULN_ID, "VULN-#", s, count=1)
                 bare = s.lstrip("*")
                 if bare.startswith("Worker record:") or bare.startswith("Carried: confirmed "):
                     continue
@@ -6531,7 +6999,7 @@ def main() -> int:
             got_ = [w_ for w_, _ in app47.get(k_, [])]
             if outcome[k_] and got_ == [outcome[k_]]:
                 txt_ = app47[k_][0][1]
-                ids_ = {x_.upper() for x_ in re.findall(r"(?i)VULN-[A-Za-z0-9-]*\d", txt_)}
+                ids_ = {x_.upper() for x_ in re.findall(r"(?i)" + VULN_ID, txt_)}
                 want_ids = car_ids.get(k_, set())
                 nm_ = re.match(r"partly withdrawn:\s*(\d+)\s+of\s+(\d+)", txt_)
                 if outcome[k_] == "partly withdrawn" and not (nm_ and int(nm_.group(1)) == r_ and int(nm_.group(2)) == n_src):
@@ -6684,6 +7152,9 @@ def main() -> int:
     lay_rows = {c[6].upper(): c for c in table_rows if c[4].lower() in ("body", "promoted")}
     lay_norm = lambda s_: " ".join(re.sub(r"[`*]", "", s_.replace("\\|", "|")).split())
     lay_o, lay_f, lay_w, lay_e, lay_a, lay_x, lay_n = [], [], [], [], [], [], 0
+    lay_c = []  # from 2.30.11: a heading whose class words are not the row's class cell (a title or a display name)
+    wv40 = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    head40 = bool(wv40) and tuple(int(x_) for x_ in wv40.groups()) >= HEADCLASS_FROM
     for b in blocks:
         bid_ = RECORD_RX.match(b).group(2)
         c = lay_rows.get(bid_.upper())
@@ -6713,6 +7184,10 @@ def main() -> int:
             lay_o.append(f"`{bid_}` reads {' → '.join(labels[:14]) or 'no fields'}" + (f" with {stray} other line(s)" if stray else ""))
         if "Evidence" in labels and not ev_fenced:
             lay_f.append(f"`{bid_}`")
+        if head40:
+            hc_ = re.search(r"—\s*(.+?)\s*\[(?:CONFIRMED|LIKELY)\]\s*$", b.splitlines()[0])
+            if hc_ and hc_.group(1).strip().strip("`*") != c[3]:
+                lay_c.append(f"`{bid_}` heads `{hc_.group(1).strip()[:50]}` where its row's class is `{c[3]}`")
         if "Worker record" in vals and lay_norm(vals["Worker record"]) != lay_norm(c[0]):
             lay_w.append(f"`{bid_}` names `{vals['Worker record'][:50]}` where its row is `{c[0]}`")
         ep_form = lambda s_: re.sub(r"\s+[|/—–-]\s+", " ", lay_norm(s_))  # ` | `, ` / `, ` — ` between the site and its name are one form
@@ -6750,13 +7225,14 @@ def main() -> int:
                              + " against the sinks its record and the records of its class merged into it name")
             if bad_al_:
                 lay_x.append(f"`{bid_}`: " + "; ".join(bad_al_[:2]))
-    lay_bad = {x_ for lst_ in (lay_o, lay_f, lay_w, lay_e, lay_a, lay_x) for x_ in (s_.split("`")[1] for s_ in lst_)}
+    lay_bad = {x_ for lst_ in (lay_o, lay_f, lay_w, lay_e, lay_a, lay_x, lay_c) for x_ in (s_.split("`")[1] for s_ in lst_)}
     fix40 = [f"{what_}: {', '.join(lst_[:3])}{' …' if len(lst_) > 3 else ''}" for what_, lst_ in (
         ("the fields in STEP 3's order — Worker record, Entry point, CWE, File, Description, Impact, Flow, Evidence, Judge, Adversarial, Remediation, Reference — with no other line between them", lay_o),
         ("Evidence as a fenced code block", lay_f), ("`Worker record:` the row's worker record id", lay_w), ("`Entry point:` the row's entry-point cell", lay_e),
+        ("the heading's class the row's class cell — the class's reference stem, never a title or a display name", lay_c),
         ("the `Adversarial:` line the row's verdict cell, then ` — ` and the one-sentence rationale, never omitted — `Adversarial: not run (severity outside adv=)` for a `not run` row", lay_a),
         ("the record's `Also at:` line after `Reference:`, its sinks as the record and the records of its class merged into it name them, one `<path>:<line>` each — no range, a file of the target, a sink the record writes short as the one file it names", lay_x)) if lst_]
-    emit("block layout", f"{lay_n - len(lay_bad)} of {lay_n} body and promoted blocks in the one layout | fields out of order, missing or with a line between {len(lay_o)} | Evidence not fenced {len(lay_f)} | Worker record not the row's {len(lay_w)} | Entry point not the row's {len(lay_e)} | Adversarial not the cell and a rationale {len(lay_a)}" + (f" | Also at not the record's {len(lay_x)}" if lay_x else ""),
+    emit("block layout", f"{lay_n - len(lay_bad)} of {lay_n} body and promoted blocks in the one layout | fields out of order, missing or with a line between {len(lay_o)} | Evidence not fenced {len(lay_f)} | Worker record not the row's {len(lay_w)} | Entry point not the row's {len(lay_e)} | Adversarial not the cell and a rationale {len(lay_a)}" + (f" | Also at not the record's {len(lay_x)}" if lay_x else "") + (f" | heading class not the row's {len(lay_c)}" if lay_c else ""),
          None, not lay_bad, ("every block is rendered from its row in the one layout — " + "; ".join(fix40)) if fix40 else None)
 
     # 41. appendix table — the appendix copies `disposition-table.md` in full, every row as the file holds it: three
@@ -6766,7 +7242,7 @@ def main() -> int:
         for l_ in text_.splitlines():
             s_ = l_.strip()
             if "|" in s_:  # as the table parser reads it: outer pipes and indentation aside
-                cells_ = [" ".join(strip_cell(x_).split()) for x_ in s_.strip("|").split(" | ")]
+                cells_ = [" ".join(strip_cell(x_).split()) for x_ in table_cells(s_)]
                 if len(cells_) == 7 and cells_[4].lower() in DISPOSITIONS:
                     out_.append(tuple(cells_))
         return out_
@@ -6961,7 +7437,7 @@ def main() -> int:
     nc_ids |= {x_.upper() for x_ in re.findall(r"(?mi)^(?:#+\s*)?\[(?:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\s+`?(" + nc_idrx + r")(?![-\w])", body_text)}
     nc_ids |= {c_[6].strip("` ").upper() for c_ in table_rows if re.fullmatch(nc_idrx, c_[6].strip("` "))}
     entry_rx = re.compile(r"^[\s#>|*_`+-]*(?:(?:\d+[.)]|\(\d+\))\s*)?(?:[*_`]*\[(?:UNVERIFIABLE|CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\][*_`]*\s*)*"
-                          r"(?:UNVERIFIABLE\s+)?[\s—–:*_`-]*(UNV(?:ERIFIABLE)?-\d{1,9}|VULN-[A-Za-z0-9-]*\d)(?![-\w])"
+                          r"(?:UNVERIFIABLE\s+)?[\s—–:*_`-]*(UNV(?:ERIFIABLE)?-\d{1,9}|" + VULN_ID + r")(?![-\w])"
                           r"(?=[\s*_`]*(?:[—–:|(),\]-]|$))", re.I)
     for l_ in nc_sec.splitlines():
         h_ = None if NC_ANS_RX.match(l_) else entry_rx.match(l_)
@@ -6987,7 +7463,7 @@ def main() -> int:
     def nc_cite(path_, line_, shown_):
         """None when the cite names a line of a source file of the target, else what is wrong."""
         n_ = target_lines(path_)
-        if n_ is None or re.match(r"(?i)(?:\.llm-sast-scanner-cache(?:/|$)|sast_report-[^/]*\.md$|(?:[A-Za-z0-9._-]+_)?sast_report-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.(?:md|html)$)", os.path.normpath(path_)):
+        if n_ is None or re.match(r"(?i)(?:\.llm-sast-scanner-cache(?:/|$)|sast_report-[^/]*\.md$|(?:[A-Za-z0-9._-]+_)?sast_report-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:\.grouped)?\.(?:md|html)$)", os.path.normpath(path_)):
             return f"cites `{shown_}`, no source file of the target — the sink's path from the target directory"
         if not 1 <= line_ <= n_:
             return f"cites `{shown_}`, past the end of its {n_} lines"
@@ -7422,24 +7898,17 @@ def main() -> int:
         # `previous run residual:` row is what this run inherits, so the copy's row is the expectation when it has no recheck line
         n_res, items_res = None, set()
         expected_res = ("copy present, recheck line unreadable" if has_mm_line else "copy present, no recheck set and no residual row") if prev_plan else (("copy absent" + (f" — the cache holds an earlier run's files ({'from ' + prev_stamp if prev_stamp else str(len(old_files)) + ' older than started:'}), so its plan was overwritten, not copied to previous-run-{started}/" if prior_run else "")) if prev_dir_exists else "none")
-    inherited = row(prev_plan, "previous run residual:") if (prev_plan and not last_mm and not has_mm_line) else None
+    # from 2.30.9 a STEP 1 row written wrong is corrected as STEP 1 rows are, by a ` → corrected <value>` append: read here
+    # and in the copy this run inherits from, as item (16) reads its row
+    wv28r = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    res_fix28 = bool(wv28r) and tuple(int(x_) for x_ in wv28r.groups()) >= RESIDUAL_FROM
+    read28 = (lambda t_, n_: (corrected_str(t_, n_) if row(t_, n_) is not None else None)) if res_fix28 else row
+    inherited = read28(prev_plan, "previous run residual:") if (prev_plan and not last_mm and not has_mm_line) else None
     if legacy28:
         expected_res = "none (an earlier version's plan: no recheck set, no residual row)"
-    row_res = row(plan, "previous run residual:")
-    def res_parse(text: str | None):
-        """`<n>` and its items (after ` — `), or None; a trailing parenthetical or note after the count is ignored, and so is
-        the recheck line's own trailing command (` — python3 .llm-sast-scanner-cache/recheck.py`), which a row copied from
-        the line carries and which names no item."""
-        text = re.sub(r"\s+—\s+python3?\s+\S*recheck\.py\b.*$", "", (text or "").strip())
-        m = re.match(r"^(\d+)\b(.*)$", text)
-        if not m:
-            return None
-        tail = m.group(2)
-        return int(m.group(1)), (tail.split(" — ", 1)[1] if " — " in tail else "")
+    row_res = read28(plan, "previous run residual:")
+    res_parse, items_of = residual_parse, residual_items
     rm = res_parse(row_res)
-    def items_of(text: str) -> set:
-        # `0 — none` and `0` say the same thing: no items
-        return {s.strip() for s in (text or "").split(",") if s.strip() and s.strip().lower() != "none"}
     if last_mm:
         res_ok = bool(rm) and rm[0] == n_res and items_of(rm[1]) == items_res
     elif inherited is not None:
@@ -7466,7 +7935,11 @@ def main() -> int:
         stale_dir = 0
     # an earlier file still where this run's workers write: never moved (a completed run's workers overwrote theirs)
     stale_left = sorted(q_.name for q_ in old_files if q_.name.startswith("deep-") and q_.parent == cache) if prior_run else []
-    stale_ok = (not prior_run or (stale_v is not None and stale_v == stale_dir)) and not stale_left
+    # from 2.30.10 the earlier run's work in this run's previous-run directory needs the row too, as STEP 1's command reads it
+    wv28s = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    prior28 = prior_run or (bool(wv28s) and tuple(int(x_) for x_ in wv28s.groups()) >= STALE_FROM and bool(prev_plan_path)
+                            and earlier_in_copy_dir(prev_plan_path.parent))
+    stale_ok = (not prior28 or (stale_v is not None and stale_v == stale_dir)) and not stale_left
     if copy_fake:
         res_ok = False
     # D1 keeps architecture-threat-model.md across a re-scan at an unchanged commit; in this flow STEP 1 writes it anew
@@ -7487,9 +7960,9 @@ def main() -> int:
         f"the previous run's plan is copied as it stands to previous-run-{started}/scan-plan.md before this plan is written, and its last `recheck: mismatches` line becomes `previous run residual:`" if (prior_run and not prev_plan) else "",
         f"the copy in previous-run-{started}/ is not the previous plan as it stood — {copy_fake}" if copy_fake else "",
         f"`stale worker files moved: <n>` counts the earlier worker files moved into previous-run-{started}/ — every `deep-*-results.md` older than `started:`" + (f", {len(stale_left)} still in the cache (first `{stale_left[0]}`)" if stale_left else f", {stale_dir} there") if not stale_ok else "",
-        ("a copy an earlier version of this skill wrote — no `started:`, `workers dispatched:`, recheck set or residual row — gives `previous run residual: none`" if legacy28 else f"`previous run residual:` reads the copy's last `recheck: mismatches` line: `{expected_res}`") if (not res_ok and prev_plan and not copy_fake) else "",
+        ("a copy an earlier version of this skill wrote — no `started:`, `workers dispatched:`, recheck set or residual row — gives `previous run residual: none`" if legacy28 else f"`previous run residual:` reads the copy's last `recheck: mismatches` line: `{expected_res}`" + (" — a row written wrong is corrected by appending ` → corrected <value> at <date +%Y-%m-%d_%H-%M-%S>` to the end of its line" if res_fix28 else "")) if (not res_ok and prev_plan and not copy_fake) else "",
         f"the skill version changed since `architecture-threat-model.md` was written (`{tm28[0]}` → `{tm28[1]}`): STEP 1 writes it anew and derives the entry list from the code" if tm28 else "") if x_]
-    emit("previous run residual", expected_res + (f" | copy not the previous plan: {copy_fake}" if copy_fake else "") + (" | threat model kept across a version change" if tm28 else "") + (f" | stale worker files moved {stale_v if stale_v is not None else 'absent'}, {stale_dir} in previous-run-{started}/" if prior_run else "") + (f" | earlier worker files left in the cache {len(stale_left)}" if stale_left else ""),
+    emit("previous run residual", expected_res + (f" | copy not the previous plan: {copy_fake}" if copy_fake else "") + (" | threat model kept across a version change" if tm28 else "") + (f" | stale worker files moved {stale_v if stale_v is not None else 'absent'}, {stale_dir} in previous-run-{started}/" if prior28 else "") + (f" | earlier worker files left in the cache {len(stale_left)}" if stale_left else ""),
          row_res if row_res is not None else "absent", res_ok and stale_ok and not tm28,
          None if (res_ok and stale_ok and not tm28) or not hint28 else "a STEP 1 line: " + "; ".join(hint28))
 
@@ -7622,7 +8095,7 @@ def run() -> int:
         tb = traceback.extract_tb(exc.__traceback__)
         own = [fr for fr in tb if os.path.abspath(fr.filename) == os.path.abspath(__file__)]
         where = f"line {(own or tb)[-1].lineno}" if tb else "unknown line"
-        mode = next((a for a in sys.argv[1:] if a.split("=")[0] in ("--gate", "--contracts", "--roster", "--prompt", "--paths", "--checks", "--ledger-start", "--duplicates", "--needs-context", "--overlaps")), None)
+        mode = next((a for a in sys.argv[1:] if a.split("=")[0] in ("--gate", "--contracts", "--roster", "--prompt", "--paths", "--checks", "--ledger-start", "--duplicates", "--merge-identity", "--needs-context", "--overlaps")), None)
         if mode:
             # a STEP 1 or STEP 2 command checks no report: its failure is its own error line, never a report mismatch
             print(f"{mode.split('=')[0][2:]}: error — script error {type(exc).__name__}: {str(exc)[:160]} at {where}; nothing checked")

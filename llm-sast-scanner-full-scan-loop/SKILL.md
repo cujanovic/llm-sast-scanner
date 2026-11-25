@@ -5,7 +5,7 @@ description: >
   "llm-sast-scanner-full-scan-loop <dir> [adv=critical,high,medium] [new-scan]" where <dir> is the target
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
 metadata:
-  version: "2.30.0"
+  version: "2.30.11"
   domain: application-security
   wraps: llm-sast-scanner-convergence-loop
 ---
@@ -239,7 +239,9 @@ and the command run again. Before this run's `scan-plan.md` is written, an exist
 as it stands to `.llm-sast-scanner-cache/previous-run-<started>/scan-plan.md` (the directory created if absent; the stale
 worker files join it below), because writing this plan destroys it; its last `recheck: mismatches` line becomes this
 plan's row `previous run residual: <n> — <items>` — `previous run residual: 0` when that line listed no items (`0 — none`
-reads the same) — or `previous run residual: none` when no earlier plan existed. When the copy has no `recheck: mismatches` line at all — the previous run ended before its recheck set (stopped, killed or crashed) and so resolved nothing — its own `previous run residual:` row is copied forward unchanged as this plan's row; a copy with neither that line nor that row — a plan an earlier version of this skill wrote, no `started:` or `workers dispatched:` row in it either — gives `previous run residual: none`. This run's `scan-plan.md` is then written
+reads the same) — and `previous run residual: none` only when no earlier plan existed: never the earlier plan's own row,
+whose `none` is that run's (a fresh scan's), and never for an earlier set that read `0`; a row written wrong is
+corrected by appending ` → corrected <value> at <date +%Y-%m-%d_%H-%M-%S>` to it. When the copy has no `recheck: mismatches` line at all — the previous run ended before its recheck set (stopped, killed or crashed) and so resolved nothing — its own `previous run residual:` row is copied forward unchanged as this plan's row; a copy with neither that line nor that row — a plan an earlier version of this skill wrote, no `started:` or `workers dispatched:` row in it either — gives `previous run residual: none`. This run's `scan-plan.md` is then written
 anew: no dispatch, gate, wave, join or `recheck:` line of the previous run stays in it — those live in the copy — because
 the recheck reads the plan's dispatch lines, join line and rosters as this run's, and a plan edited in place
 carried a previous run's dispatch lines and recheck lines under a new header. `scan-plan.md` opens with the rows `invocation: <the skill invocation as given>`, `model: <the model this
@@ -252,7 +254,7 @@ target directory's, kept to letters, digits, `.`, `_` and `-`:
 — `wrapper:
 llm-sast-scanner-full-scan-loop v<this file's frontmatter version>`, `started: <date +%Y-%m-%d_%H-%M-%S, run when
 this file is first written>` and `earlier-reports: <n> — <name> <bytes>, ...` — every report already in `<dir>`,
-`sast_report-*.md` or `<repo>_sast_report-*.md`, under the name it was written with, with its byte size, or `earlier-reports: 0`, `ledger rows at start: <n>` and `previous run residual: <…>` — before anything else in this run reads or writes `project-memory.md`, STEP 1
+`sast_report-*.md` or `<repo>_sast_report-*.md` — never a `.grouped.md` or `.grouped.html` view, which is no report — under the name it was written with, with its byte size, or `earlier-reports: 0`, `ledger rows at start: <n>` and `previous run residual: <…>` — before anything else in this run reads or writes `project-memory.md`, STEP 1
 copies it to `.llm-sast-scanner-cache/project-memory.md.pre-write-<started>` — that exact name, `<started>` the
 `started:` row's value — and the `ledger rows at start:` row, left out of the plan's first write and added among these
 rows before `workers dispatched:` is written, is the whole line
@@ -265,7 +267,16 @@ memory (a first run's template holds none): the command counts, in the copy the 
 heading that match the ledger row pattern of STEP 3's recheck item (6), the same measure as `ledger rows after`, and no
 line outside that section — the false-positive section's rows share the shape, run after run counted the whole file
 and corrected the row afterwards, and one session counted the previous run's copy and wrote its count over a larger
-ledger; `0`, over an empty copy, when the file is absent or empty. An existing `project-memory.md` is the ledger every later run builds on: STEP 1
+ledger; `0`, over an empty copy, when the file is absent or empty. The same command, run as this skill's own file and never a
+cache copy (a new-scan's cache holds the earlier run's), also refuses a plan whose `wrapper:` row is absent or names another
+version — the row every later reading takes its rules from, so a row copied from the earlier plan runs this run under the
+earlier rules — and, in a git checkout where git would list `.llm-sast-scanner-cache/` as untracked, writes the line
+`.llm-sast-scanner-cache/` to the repository's `.git/info/exclude` itself (never `.gitignore`), naming a file it cannot write;
+where the copy in `previous-run-<started>/` makes the value certain it also refuses a `previous run residual:` row that is
+absent or does not read the copy's last `recheck: mismatches` line, and names the row to write in its place; and where
+an earlier run left the cache it refuses a plan whose earlier worker files are still in the cache or whose
+`stale worker files moved:` row is absent or does not count those in `previous-run-<started>/`, naming the row.
+An existing `project-memory.md` is the ledger every later run builds on: STEP 1
 copies it and never deletes it, re-creates it or initialises it from the base skill's template — only an absent file is
 initialised, after its empty copy is written — and an existing `scan-plan.md` is copied into `previous-run-<started>/`
 before this plan replaces it, never discarded; at a `new-scan` the copy's ledger is what the Same-commit carry and the
@@ -298,8 +309,9 @@ the written record of a decision that otherwise stays in one agent's context and
 | `scan-plan.md.at-dispatch-<started>` | STEP 2 | `scan-plan.md` as it stood the moment `workers dispatched:` was written — what recheck item (20) compares the STEP 1 rows against |
 | `recheck.py` | STEP 3 | this skill's shipped recheck, copied unchanged from the skill directory — the `script sha256` line proves it — and run after every report write; it computes every `recheck:` line from these artifacts |
 
-Before dispatching STEP 2, move every `deep-*-results.md` in the cache whose modification time precedes the
-`started:` row into `.llm-sast-scanner-cache/previous-run-<started>/` — an earlier run's file at the same commit
+When the previous plan is copied — before this plan is written, so before `--ledger-start` runs, and never later than
+dispatching STEP 2 — move every `deep-*-results.md` in the cache (at STEP 1 each is an earlier run's, its modification
+time before the `started:` row) into `.llm-sast-scanner-cache/previous-run-<started>/` — an earlier run's file at the same commit
 carries a header and pinning the gate accepts, and a worker that never writes must leave an absent file, never an
 old one that passes — recording `stale worker files moved: <n>`; the earlier run's `prompts/` directory,
 `writer-prompt.md` and `repair-prompt.md` go into the same directory, uncounted, and `--paths` and `--prompt` reject a
@@ -329,8 +341,9 @@ the `report:` row, in place, under that name — except a name recheck item (30)
 time chosen rather than read: that report is renamed once, its `<repo>_` prefix kept, to a fresh `date +%Y-%m-%d_%H-%M-%S` output and the new name
 appended as a `report:` row, one report under its true name and never a second one — and a name item (30)'s `report
 prefix` line reads without the `repo:` row's prefix is renamed once the same way, to that prefix and a fresh output; a second report, either name form, whose name timestamp is at or after the
-scan-plan's `started:` row is a STEP 3 error and is deleted before the run ends. A report, either name form, whose name
-timestamp precedes `started:` is an earlier run's result and belongs to the user, the `.html` view beside it too: this session and every subagent it
+scan-plan's `started:` row is a STEP 3 error and is deleted before the run ends — the report's two grouped views,
+`<report>.grouped.html` and `<report>.grouped.md`, are no second report and stay. A report, either name form, whose name
+timestamp precedes `started:` is an earlier run's result and belongs to the user, its grouped views beside it too: this session and every subagent it
 starts never writes to it, renames it or deletes it. "One report" means one report from this run, not one report in
 the directory — a run that removes or rewrites an earlier report has destroyed a record that no repair can restore,
 and the close-out reports it by file name rather than hiding it.
@@ -420,7 +433,11 @@ names that file (the path test below):
 > not hold, because a named guard, type fact or deployment fact defeats it, write for that sink one line
 > `ledger refuted: <class> | <sink file:line> — <that guard, function or file:line>`
 > with the ledger row's own class and sink, never a finding or a clearance in its place — and write the line
-> `new entry points: <count>` (`0` is a valid count); write `ledger empty` when there was no ledger. Before the final line, check your own file as the gate
+> `new entry points: <count>` (`0` is a valid count; already reported are the entry points the `Entry point:` lines of the
+> records at that sink and class name in the newest report the scan-plan's `earlier-reports:` row names — that report
+> itself, never one of its grouped views, and only those records' `Entry point:` lines read — every other one is new,
+> and every one is new where that report holds no such record); write `ledger empty` when there was no
+> ledger. Before the final line, check your own file as the gate
 > will: its first line is the `procedure:` line above; it holds `ledger empty` on an empty ledger and `new entry points:
 > <count>` on a populated one; each `ledger refuted:` line reads
 > `ledger refuted: <class> | <sink file:line> — <the guard>`
@@ -489,6 +506,11 @@ them carries a time earlier than that completion time; a first-attempt dispatch 
 completion was written after the fact and records nothing about when its worker ran — such lines are counted in the
 appendix as `dispatch lines late: <n>`, and a wave completed over missing lines is a STEP 2 error. A re-run
 worker's dispatch line is written under the wave it replaces, in the same form and ending `(re-run: <reason>)`, and is not a wave.
+A session that starts its workers through a bounded pool instead of waves — at most `<P>` running at once, the next
+started as one ends — writes beneath `workers dispatched: <n>` the line `dispatch: pool of at most <P>` and no `waves:`
+or `wave <k>:` line, then the same per-worker dispatch line as each worker starts, `<lens>/p<n>: <start id> <time> paths
+<k>/<k>`, a later start of a pair ending `(re-run: <reason>)`: its rosters, if STEP 1 wrote them, plan nothing, and
+recheck item (25) reads the pool.
 Before any worker prompt is sent — first dispatch or re-run — it is written to
 `.llm-sast-scanner-cache/prompts/<lens>-p<n>.md` and `python3 <this skill's directory>/recheck.py --paths
 .llm-sast-scanner-cache/prompts/<lens>-p<n>.md <lens>/p<n>` is run from the target: it tests every filesystem path the
@@ -824,7 +846,8 @@ opening `Adversarial: DOWNGRADED` or `Adversarial: DISPUTED` that does not match
 contains that expression verbatim; (3) `first-line tags` — every body block's first line
 ending `[CONFIRMED]` or `[LIKELY]`; (4) `merges with a different entry point` — the number of `merged` rows whose entry point, sink `file:line` or class differs from their target body row's, required to be 0,
 a duplicate the writer judged under the **Duplicates** rule aside — its `duplicate candidate:` line `merged into` the kept row, a
-hop merge's (one entry point, one record's sink a hop on the other's `Flow:` line) among them,
+hop merge's (one entry point, one record's sink a hop on the other's `Flow:` line) among them, a record whose listed pair
+partner is merged into the kept row's block along that partner's own pair among them too (`through a pair partner <n>`),
 the lower worker severity merged and, across keys, the kept block's `Also:` line and the merged key no ledger row of the copy —
 and a group overlap aside — one class and entry point, as each record's own `Entry point:` names it too, the merged
 record's sink on the kept block's group line (the kept record's `Also at:` line and those of the records of its class
@@ -915,7 +938,9 @@ a run whose `earlier-reports:` row reads `0` has nothing to join, so its absent 
 the pre-write copy — read after STEP X's class correction — that holds neither a body record — at its `File:` sink, or, at its class, a line its record's `Also at:` line names — a carried row (or a line a carried block's `Also at:` line names) nor a `refuted` row this run still has its ledger row and its brief carries
 `not re-found <this run's date>`, counted `<marked>/<such keys>` with `rows gone <g>`, required equal and `0`: the
 same-commit rule's mark is how a later reader tells a miss from a fix, and one write left missed
-sinks unmarked while the run ended clean; (25) `wave rosters` — the scan-plan's `wave roster <k>:`
+sinks unmarked while the run ended clean; (25) `wave rosters` — under a `dispatch: pool of at most <P>` line, the
+first-attempt dispatch lines name every pair of the cut once and none outside it, `workers dispatched:` counts the cut,
+and the dispatch-time counts below read `0`; otherwise the scan-plan's `wave roster <k>:`
 lines hold every lens/partition pair once — at N partitions exactly every lens on p1 to p<N> (browser on none of them
 when it has partitions of its own) and each later partition's readers alone — none above fifteen, and the first-attempt dispatch lines of each wave — those at or after its `started` time and before the next wave's,
 so a start retried after a rate-limit interval stays in its wave — are exactly that wave's roster, counted `<waves matching>/<rosters>` with `over cap <c>`,
@@ -949,7 +974,8 @@ to the records counted under that heading and to the histogram's line, Total the
 or `[LIKELY]` — Total's their sums, counted `confirmed/likely <row> <c>/<l>=<c>/<l>`, a table without the two columns
 reading `columns absent` and a record whose heading carries neither tag failing the item; (28) `previous run residual` —
 the scan-plan's `previous run residual:` row against the last `recheck: mismatches` line of `previous-run-<started>/scan-plan.md` (or, when that copy has no such line, against the copy's own `previous run residual:` row),
-count and items alike, `none` only when no earlier plan exists; a copy missing where an earlier run left a plan — a
+count and items alike, `none` only when no earlier plan exists, the row read as its last ` → corrected <value>` append
+says, here and in the copy; a copy missing where an earlier run left a plan — a
 `previous-run-<started>/` directory holding moved worker files but no plan, or a cache that is an earlier run's as item
 (16) reads it; an empty directory is no earlier run — reads `copy absent` and is a mismatch; a copy whose own `started:` is
 not earlier than this run's, or that is the earlier run's at-dispatch copy though that run went on to write its report,
@@ -1002,7 +1028,8 @@ tag, and none outside the five severity sections and the Unverifiable section; (
 promoted block reads the one layout below: its `Worker record:` and `Entry point:` lines its row's, its Evidence a
 fenced code block, no other line between its fields, and its `Adversarial:` line the row's cell followed by the
 rationale, three words at least — and a body block's `Also at:` line naming the sinks its record's names, `| Also at not
-the record's <n>` shown when not 0; (41) `appendix table` — the appendix holds every row of `disposition-table.md` as the
+the record's <n>` shown when not 0; from 2.30.11 its severity line naming the row's class cell, `| heading class not the
+row's <n>` shown when not 0; (41) `appendix table` — the appendix holds every row of `disposition-table.md` as the
 file holds it; (42) `scope exclusions` — the appendix reproduces every row of `scope-excluded.txt`, and
 `excluded: <p> paths / <l> lines` has `p` its row count and `l` the lines of the regular files it names, counted from
 them; (43) `class clearances` — `class clearances <n>` is the number of lines across the worker files that hold
@@ -1162,8 +1189,10 @@ carries a verdict for) into batches — `reviews/batches.md`, each batch with it
 `reviews/prompts/` — and a review file written before its batch's cut is owed again. A cut that prints `review batches:
 refused` cuts nothing: it names each `body` row at a sink and class whose earlier verdict stands that part A left
 without that verdict as its starting cell, or out of the continuity join — a row reviewed without its carried verdict
-is reviewed as new, and its reviewed line is never edited — and the session starts the writer for part A once more,
-its `send part A:` line followed by that line, then cuts again; `review: refused` from `--review-pending cut` names
+is reviewed as new, and its reviewed line is never edited — or each `merged` row no merge rule allows, listed in
+`merge-refusal.md` with its fix and the pairs `--duplicates` lists for it, which part A undoes and whose pairs it judges
+in that same start (a pair that is one finding merged, into the block its other row is or is merged into) — and the
+session starts the writer for part A once more, its `send part A:` line followed by that line, then cuts again; `review: refused` from `--review-pending cut` names
 such a row part B or a repair added, and the writer is started once more with `send part B:` followed by that line.
 It then asks `--review-pending`,
 starts each prompt a `review pending:` line names as a write-capable subagent sent the one line `You are the Step 6
@@ -1235,12 +1264,12 @@ writer's, a repair's — and after any write of this session's own, the set is r
 `recheck:` set has not been rechecked, and the run does not end on it: before the final message this session compares
 the report's modification time with the last `recheck:` set's and records a set again with `--record` if the report is newer. Then, as its last action before the final message and
 whatever that last set reads — a run that ends with mismatches named still has its report — this session renders a
-parallel triage view of the one report the last `report:` row names, beside it — an HTML rendering, not a second
-report: run `python3 <the base llm-sast-scanner skill's directory>/report-to-triage-html.py <report-name>` where
-<report-name> is that file, and it writes that name with its `.md` replaced by `.html` into `<dir>`. The view is never
-a `report:` row, never counted among the reports, and never hand-written; a non-zero exit or an absent Pygments
-leaves it plain or unwritten and never sends the report to repair or fails the run, and the `.md` is untouched so no
-new `recheck:` set is owed. D3 includes, among others: negative-verdict re-derivation, the
+pair of grouped views of the one report the last `report:` row names, beside it — renderings, not a second report:
+run `python3 <the base llm-sast-scanner skill's directory>/report-to-triage-html.py <report-name>` where <report-name>
+is that file, and it writes that name with its `.md` replaced by `.grouped.html` and by `.grouped.md` into `<dir>`.
+The views are never a `report:` row, never counted among the reports, and never hand-written; a non-zero exit or an
+absent Pygments leaves them plain or unwritten and never sends the report to repair or fails the run, and the report is
+untouched so no new `recheck:` set is owed. D3 includes, among others: negative-verdict re-derivation, the
 cross-lens shared-primitive rule, the BURIED-SINK AUDIT, Adversarial Impact Validation, and citation verification — never of a carried block, which the
 Same-commit carry reads. Run all of them. Whoever writes the report — this session or a consolidation subagent — reads
 `scan-plan.md` first: the header's `Invocation:`, `Model:` and `Base SHA:` lines are copied from its
@@ -1349,7 +1378,10 @@ record of the lower worker severity is `merged` into the other — on a tie the 
 copy is kept, then a `[CONFIRMED]` record over a `[LIKELY]` one, else the one `--duplicates` lists first — and the kept
 block gains a last line after `Reference:`, `Also: <class> — <worker record> at <sink file:line>`, when the merged
 record's class or sink differs, so neither class leaves the report, or when it names a fix the kept block lacks, with
-` — <that fix>` after it. A record whose own key is a ledger row of the pre-write copy is never merged into another key —
+` — <that fix>` after it. A record whose listed pair partner is merged into a block joins that block on its own pair's
+judgement — three records of one finding, its pair with the kept record unlisted — as any merge: the lower worker
+severity merged, the kept block's `Also:` line naming it, never a ledger key of the copy; the pair, both rows in one
+block, the table answers. A record whose own key is a ledger row of the pre-write copy is never merged into another key —
 merged, that row would read as not re-found; a group overlap's, which the kept block's `Also at:` line holds, aside — so when the record to be merged away holds one, both stay `body` and the
 pair is `linked`: two findings in the counts, the price of keeping the ledger row, each block's last line after
 `Reference:` naming the other on an `Also:` line. A pair one or both of whose records are merged into blocks `linked`
@@ -1508,6 +1540,8 @@ lowers this record no further`, counted under `voided`: the configuration still 
 Step 6 and citation verification update the `disposition` and `verdict` cells of this table — never a carried row's,
 whose cells are its block's. The body is then
 rendered from the table: one Finding Format record per `body` row, in severity order, carrying the row's VULN id.
+Its severity line names the row's class cell — the class's reference stem, `[HIGH] VULN-012 — sql_injection
+[CONFIRMED]` — never a title or a display name a worker's record may carry, so one class reads one way across the report.
 Every block has one layout, so two runs' blocks diff line for line: the severity line, then
 `Worker record: <worker record id>` — or, for a carried block, its `Carried:` line in that position — then `Entry point: <the row's entry point>`, then the base skill's fields in its
 order — CWE, File, Description, Impact, Flow, Evidence as a fenced code block, Judge, Adversarial, Remediation,
@@ -2533,6 +2567,22 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   partition, many of its records outside CI, IaC and configuration files being found by no base lens. On the largest
   scopes this cuts a full scan's workers substantially; a repository with docs and no lock files, test code or browser
   family gains two workers, the docs partition's readers.
+- **A body block's severity line names its row's class stem because reports mixed a class's stem, its display name
+  and per-finding titles in their headings** — the table and the ledger held the stem while the headings read
+  `Business Logic`, `SSRF` or a sentence — and the grouped views, keyed on the heading's words, would have split one
+  class at one sink into two groups. The views now group on the stem of the block's `Reference:` line as well.
+- **STEP 1's ledger command reads the plan's `wrapper:` row and the cache's git exclusion because one new-scan's STEP 1
+  copied the earlier plan's version into the row** — every reading gated on it then ran the earlier rules, unseen until
+  the last recheck — and several runs left the cache for git to list as untracked, a commit away from publishing the
+  findings. Both are read before any worker runs, from this skill's own file, since a new-scan's cache holds the
+  earlier run's copy of the script.
+- **A record may join the block its pair partner is merged into, and a refused merge's pairs are judged when it is
+  undone, because one run's cut refused merges of records that were one finding into a block of another class** — each
+  pair with the kept record unlisted — and the restart that undid them changed nothing else, so the pairs among the
+  undone rows reached a writer told to keep the table as it stood: it answered them with words no item reads, and the
+  repair that merged most of them along their own pairs found a few with no answer the table could bear, a record of
+  one key whose same-key partner was merged across classes. The cut now names each refused row's listed pairs for
+  part A to judge, and item (4) reads a merge through a partner as one finding's.
 - **A hop merge needs no listed pair because two lenses often report one missing check at two points of one request
   path,** where the route lacks the check and where the downstream call trusts what it let through, and the pair list
   keys on one sink: such records stayed apart, and a writer that merged them had no line the recheck would accept.

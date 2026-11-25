@@ -10,7 +10,7 @@ description: >
   consolidator writes a timestamped consolidated report from their verdicts.
   With mode=single it runs the entire convergence loop in one context (strongest convergence/coverage guarantee).
 metadata:
-  version: "1.20.0"
+  version: "1.20.1"
   domain: application-security
   wraps: llm-sast-scanner
 ---
@@ -344,11 +344,11 @@ review: a review file is a review subagent's, sealed by its last line.
 > report's appendix ends with a **Body/histogram reconciliation** block of five plain lines,
 > `<severity>: <records counted in body> / <histogram count>`, all equal, written after the recount and before the
 > completion sentinel. Exactly one report file is written per run, and as its FINAL line, once it is fully written,
-> append `<!-- LLM-SAST-COMPLETE -->`. Then render a parallel triage view of that one
-> report beside it — an HTML rendering, not a second report: run `python3 <the base llm-sast-scanner skill's
+> append `<!-- LLM-SAST-COMPLETE -->`. Then render the two grouped views of that one
+> report beside it — renderings, not a second report: run `python3 <the base llm-sast-scanner skill's
 > directory>/report-to-triage-html.py <report-name>` where <report-name> is the report just written, and it writes
-> that name with its `.md` replaced by `.html` into the same directory; a non-zero exit or an absent Pygments
-> leaves it plain or absent and never fails the run, and the `.md` is unchanged. **Non-convergence escalation:** read each lens's
+> that name with its `.md` replaced by `.grouped.html` and by `.grouped.md` into the same directory; a non-zero exit
+> or an absent Pygments leaves them plain or absent and never fails the run, and the report is unchanged. **Non-convergence escalation:** read each lens's
 > CONVERGENCE STATUS from its `deep-<lens>-results.md`; if ANY lens reports `NOT CONVERGED` (stopped at the
 > pass-5 ceiling or the pass-10 hard cap), the **Executive Summary MUST open with a prominent warning** that the audit did not saturate and is
 > likely INCOMPLETE for those lens(es) — name them and their last-pass new-bug counts, note that 100% coverage
@@ -418,7 +418,7 @@ GROUND RULES
   (a minified or generated bundle) and committed package-manager runtimes (`.yarn/releases`, `.yarn/plugins`,
   `.pnp.cjs`, `.pnp.loader.mjs`), each listed in `.llm-sast-scanner-cache/scope-excluded.txt` with its measured byte length; and **the scanner's OWN outputs — the `.llm-sast-scanner-cache/` directory
   (architecture-threat-model.md, project-memory.md, scope-manifest.txt, `*-results.md`, final-report.md) and any
-  `sast_report-*.md` / `<repo>_sast_report-*.md` reports it wrote, with their `<repo>_sast_report-<timestamp>.html` views — that exact name, never other `.html` files, which are source** (they are tool artifacts, not code under review). If a specific dependency
+  `sast_report-*.md` / `<repo>_sast_report-*.md` reports it wrote, with their `<repo>_sast_report-<timestamp>.grouped.html` and `.grouped.md` views — those exact names, never other `.html` or `.md` files, which are source** (they are tool artifacts, not code under review). If a specific dependency
   must be reviewed, do it deliberately — not as part of the line-by-line repo sweep.
   **Lock files and vendored/committed third-party source that ships stay IN scope** — dependency-confusion,
   plaintext-registry and integrity findings exist ONLY in the lock file, and vendored code is reachable at
@@ -437,7 +437,7 @@ GROUND RULES
   { git ls-files --cached --others --exclude-standard 2>/dev/null || find . -type f; } \
     | grep -ivE '(^|/)(node_modules|dist|build|out|\.git|\.llm-sast-scanner-cache|coverage)/' \
     | grep -ivE '\.(min\.js|bundle\.js|map|png|jpe?g|gif|webp|ico|pdf|zip|gz|jar|woff2?|ttf|mp4|so|dylib|dll|exe|wasm)$' \
-    | grep -ivE '(^|/)(sast_report-[^/]*\.md|([^/]*_)?sast_report-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.(md|html))$' \
+    | grep -ivE '(^|/)(sast_report-[^/]*\.md|([^/]*_)?sast_report-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(\.grouped)?\.(md|html))$' \
     | tr '\n' '\0' | xargs -0 grep -Il '' 2>/dev/null \
     | while IFS= read -r f; do \
         maxb=$(LC_ALL=C awk '{ if (length > m) m = length } END { print m + 0 }' "$f"); \
@@ -459,7 +459,7 @@ GROUND RULES
   exceeds 2000 bytes (a minified or generated bundle) — writing each as a `path<TAB>reason` row with the
   measured byte length to `.llm-sast-scanner-cache/scope-excluded.txt` (they are listed there, never read,
   counted against coverage, or partitioned). This is a mechanical limit of the reader, not a size judgment.
-  The `.llm-sast-scanner-cache` dir-exclude and the `sast_report-*.md` / `<repo>_sast_report-*.md` report and `<repo>_sast_report-<timestamp>.html` view name-excludes (that name only — any other `.html` is source and stays in scope) keep the scanner's OWN
+  The `.llm-sast-scanner-cache` dir-exclude and the `sast_report-*.md` / `<repo>_sast_report-*.md` report and `<repo>_sast_report-<timestamp>.grouped.html` / `.grouped.md` view name-excludes (those names only — any other `.html` or `.md` is source and stays in scope) keep the scanner's OWN
   artifacts out of scope — **critical on a non-git target**, where the `find .` fallback honors no `.gitignore`,
   so without them the tool would read its own memory/results/reports back in as "source" and inflate the
   denominator. Seed the LOOP CONTROL coverage map from this list and tick each file off as its lines are read.
@@ -665,7 +665,7 @@ COVERAGE VERIFICATION (run whenever the loop stops — at convergence, the pass-
   ledger sink in the file is this range's when the range holds its line; and an unread range in it is written
   `<path>:<from>-<to>` within those bounds.
   List excluded paths (binaries, `node_modules/`, build output, derived artifacts cleared by the Step 1 skip
-  rule, the scanner's own `.llm-sast-scanner-cache/` + `sast_report-*.md` / `<repo>_sast_report-*.md` reports and their `<repo>_sast_report-<timestamp>.html` views) separately as "excluded" — they are
+  rule, the scanner's own `.llm-sast-scanner-cache/` + `sast_report-*.md` / `<repo>_sast_report-*.md` reports and their `<repo>_sast_report-<timestamp>.grouped.html` / `.grouped.md` views) separately as "excluded" — they are
   not coverage gaps. Lock files and vendored code that ships are in scope, so they never appear in that list.
 - If any in-scope file or line range was NOT fully read, run one more targeted pass over only the
   unread lines until coverage is 100%. (This coverage-completion pass does not count toward the
@@ -734,10 +734,11 @@ OUTPUT (single-agent mode)
   completion sentinel. Exactly one report file is written per run. As the report's FINAL line, append
   `<!-- LLM-SAST-COMPLETE -->` once it is fully written, so any resume/skip check can tell a finished report from
   a crashed partial one.
-- Render a parallel triage view beside the report — an HTML rendering of that one report, not a second report: run
+- Render the two grouped views beside the report — renderings of that one report, not a second report: run
   `python3 <the base llm-sast-scanner skill's directory>/report-to-triage-html.py <report-name>` where <report-name>
-  is the report just written; it writes that name with its `.md` replaced by `.html` into the current dir. A
-  non-zero exit or an absent Pygments leaves it plain or absent and never fails the run; the `.md` is unchanged.
+  is the report just written; it writes that name with its `.md` replaced by `.grouped.html` and by `.grouped.md`
+  into the current dir. A non-zero exit or an absent Pygments leaves them plain or absent and never fails the run;
+  the report is unchanged.
 - NON-CONVERGENCE ESCALATION (report body, not just the loop log). If the CONVERGENCE STATUS was
   `NOT CONVERGED` (EITHER forced stop — the pass-5 ceiling without extending, or the pass-10 hard cap), the
   **Executive Summary** MUST open with a prominent warning that the audit did not saturate and is likely

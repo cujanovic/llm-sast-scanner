@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""Render a llm-sast-scanner report (`<repo>_sast_report-*.md` or `sast_report-*.md`) into a
-self-contained triage HTML view. Collapsed finding cards (severity + one-line impact; expand for all
-fields), a summary counted FROM the records, Pygments-highlighted Evidence in both themes, and the
-report's other text (summary, tables, appendix) rendered from its markdown. Escapes all report text
-(Evidence quotes scanned code). No JS, no external requests.
+"""Render a llm-sast-scanner report (`<repo>_sast_report-*.md` or `sast_report-*.md`) into its two grouped views:
+`<report>.grouped.html`, a self-contained triage page, and `<report>.grouped.md`, the same groups in markdown. A group
+is the report's findings of one severity, sink line, class and Step 6 verdict: one finding shows its whole record; a
+group of several shows its first record whole and a table of every member — finding, entry point, Adversarial line.
+The report stays the checked record: the views count groups, the report's histogram counts findings. A summary counted
+FROM the records, Pygments-highlighted Evidence in both themes, and the report's other text (summary, tables,
+appendix) rendered from its markdown. Escapes all report text (Evidence quotes scanned code). No JS, no external
+requests. The grouped markdown holds no `[SEVERITY] VULN-` record heading and no completion sentinel: read as a report,
+it fails.
 
-Usage: report-to-triage-html.py REPORT.md [-o OUT.html]
-With no -o, writes REPORT with its .md replaced by .html, beside it. The .md is never modified: an
-output ending in .md, or naming the report itself, is refused (a .md would be read back as a report).
-The view belongs beside the report, which scope enumeration excludes. Exit 2 if the report cannot be
+Usage: report-to-triage-html.py REPORT.md [-o OUT.grouped.html] [--md-out OUT.grouped.md]
+With no -o/--md-out, writes both beside the report: its name with `.md` replaced by `.grouped.html` and
+`.grouped.md`. The report is never modified: an html output ending in .md, a markdown output not ending in
+`.grouped.md`, an output naming the report itself, and a `.grouped.md` given as the report are refused. The views
+belong beside the report, under names scope enumeration and report listing exclude. Exit 2 if the report cannot be
 read; a non-zero exit is never a reason to fail a scan."""
 import sys, os, re, html, argparse
 
 # Record-heading / any-heading / fence recognition. Kept byte-identical to the shipped recheck's
 # REC_HEAD_RX / ANY_HEAD_RX / FENCE_RX so a card is a record exactly where the gate reads one; this
 # renderer needs no import and runs wherever python3 does.
-REC_HEAD = re.compile(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\**\s+\**(VULN-[A-Za-z0-9-]*\d)", re.I)
+VULN_ID = r"VULN-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+REC_HEAD = re.compile(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\]\**\s+\**(" + VULN_ID + r")", re.I)
 ANY_HEAD = re.compile(r"^(?:#+ )?\**\[(CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\]", re.I)
 FENCE = re.compile(r"^\s*(?:```|~~~)")
 
@@ -60,7 +66,7 @@ def parse(text):
             if m:  # start a finding card
                 flush()
                 sev = m.group(1).upper(); sev = "INFO" if sev.startswith("INFO") else sev
-                rest = re.sub(r"^(?:#+ )?\**\[[^\]]+\]\**\s*\**VULN-[A-Za-z0-9-]*\d\**", "", l)
+                rest = re.sub(r"^(?:#+ )?\**\[[^\]]+\]\**\s*\**" + VULN_ID + r"\**", "", l)
                 cls = re.sub(r"\[[^\]]*\]", "", rest.lstrip(" —-")).strip() or "finding"
                 vm = re.search(r"\[(CONFIRMED|LIKELY|UNVERIFIABLE)\]", l, re.I)
                 cur = {"type": "rec", "lines": [l], "sev": sev, "id": m.group(2), "cls": cls,
@@ -269,7 +275,8 @@ code{font-family:var(--mono);font-size:.92em;background:var(--chip);padding:1px 
 pre.pcode{margin:10px 0;padding:10px 12px;overflow:auto;background:var(--code);border:1px solid var(--line);border-radius:8px;font:12.5px/1.5 var(--mono);color:var(--ink)}
 .dash{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 18px}
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 15px;min-width:86px}
-.stat .n{font-size:22px;font-weight:700}.stat .l{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.stat .n{font-size:22px;font-weight:700}.stat .l{font-size:12px;font-weight:600;color:var(--ink);text-transform:uppercase;letter-spacing:.05em}
+.stat .g{font-size:11px;font-weight:400;color:var(--muted);text-transform:none;letter-spacing:0;margin-top:2px}
 .stat.CRITICAL .n{color:var(--crit)}.stat.HIGH .n{color:var(--high)}.stat.MEDIUM .n{color:var(--med)}.stat.LOW .n{color:var(--low)}
 .chip{display:inline-flex;align-items:center;font:600 11px/1 var(--sans);letter-spacing:.04em;padding:5px 9px;border-radius:999px;background:var(--chip);text-transform:uppercase}
 .chip.CRITICAL{background:var(--crit);color:#fff}.chip.HIGH{background:var(--high);color:#241a08}.chip.MEDIUM{background:var(--med);color:#241a08}.chip.LOW{background:var(--low);color:#fff}.chip.INFO{background:var(--chip);color:var(--ink)}
@@ -292,72 +299,225 @@ pre.evcode{margin:0;padding:12px 14px;overflow:auto;font-family:var(--mono);font
 .field.ref{color:var(--muted);font-size:13px;margin-top:12px}
 """
 
-def render(blocks, title):
+def card_body(b):
+    """One record's card body (its fields, Flow, Evidence, callouts) and summary line, as the triage view shows it."""
+    f, ev_lang, ev_code = rec_fields(b)
+    impact = f.get("Impact", f.get("Description", ""))
+    oneline = html.escape((impact[:150] + "…") if len(impact) > 150 else impact)
+    vchip = f'<span class="chip v {b["verdict"]}">{html.escape(b["verdict"].title())}</span>' if b["verdict"] else ""
+    meta_parts = [f'<span><b>{k}</b> {md_inline(f[k])}</span>' for k in ("CWE", "File", "Entry point", "Worker record") if f.get(k)]
+    body = [f'<div class="meta">{"".join(meta_parts)}</div>']
+    for lab in ("Description", "Impact"):
+        if f.get(lab):
+            body.append(f'<div class="field"><span class="lab">{lab}.</span> {md_inline(f[lab])}</div>')
+    if f.get("Flow"):
+        steps = [s.strip() for s in re.split(r"[→→]", f["Flow"]) if s.strip()]
+        body.append('<div class="field"><span class="lab">Flow</span><ol class="flow">' +
+                    "".join(f"<li>{md_inline(s)}</li>" for s in steps) + "</ol></div>")
+    for lab in ("Also at", "Context"):
+        if f.get(lab):
+            body.append(f'<div class="field"><span class="lab">{lab}.</span> {md_inline(f[lab])}</div>')
+    if ev_code is not None:
+        bar = html.escape(f.get("File", ev_lang or "evidence"))
+        body.append(f'<div class="ev"><div class="bar">{bar}</div><pre class="evcode">{highlight_code(ev_code, ev_lang, f.get("File"))}</pre></div>')
+    for lab, cls in (("Judge", ""), ("Adversarial", "adv"), ("Remediation", "rem")):
+        if f.get(lab):
+            body.append(f'<div class="callout {cls}"><div class="lab">{lab}</div>{md_inline(f[lab])}</div>')
+    if f.get("Blocked by"):
+        body.append(f'<div class="callout adv"><div class="lab">Blocked by</div>{md_inline(f["Blocked by"])}</div>')
+    if f.get("Reference"):  # last: what the finding was judged against, read after its remediation
+        body.append(f'<div class="field ref"><span class="lab">Reference.</span> {md_inline(f["Reference"])}</div>')
+    summ = (f'<span class="chip {b["sev"]}">{b["sev"].title()}</span> '
+            f'<strong>{html.escape(b["id"])} — {html.escape(b["cls"])}</strong> {vchip} '
+            f'<span class="oneline">{("— " + oneline) if oneline else ""}</span>')
+    return summ, "".join(body), f
+
+VERDICT_WORDS = ("STANDING", "DOWNGRADED", "DISPUTED", "WITHDRAWN")
+
+def sink_line(file_value):
+    """A `File:` value's first `path:line` (a range by its first line), else the value as written."""
+    s = re.sub(r"[`*]", "", file_value or "").strip()
+    m = re.search(r"([^\s,;()]+?):(\d+)", s)
+    return f"{m.group(1)}:{m.group(2)}" if m else (s or "(no file)")
+
+def step6_word(adv):
+    """The Step 6 verdict a record's `Adversarial:` line opens with, else what stands there (a record Step 6 did not judge)."""
+    m = re.match(r"\s*\**\s*([A-Za-z]+)", adv or "")
+    if m and m.group(1).upper() in VERDICT_WORDS:
+        return m.group(1).upper()
+    return "no Step 6 verdict" if not (adv or "").strip() else re.split(r"\s[—–-]\s|[.;(]", adv.strip())[0][:40]
+
+def class_of(r):
+    """A record's class as the recheck reads it: the stem of the first reference file its `Reference:` line names
+    (`references/<stem>.md`), else the words of its heading — so one class spelled two ways (a title, a display name,
+    the stem) at one sink is one group."""
+    for l in r["lines"]:
+        m = re.search(r"references/([a-z0-9_]+)\.md", l)
+        if m and re.match(r"^\**Reference:", l.strip()):
+            return m.group(1)
+    return r["cls"]
+
+
+def groups_of(blocks):
+    """The blocks in report order, each run of records (one severity section) grouped by (severity, sink line, class,
+    Step 6 verdict) in first-appearance order: [('prose', block) | ('group', key, [records])]."""
+    out, run = [], []
+    def flush():
+        g = {}
+        for r in run:
+            f, _, _ = rec_fields(r)
+            g.setdefault((r["sev"], sink_line(f.get("File", "")), class_of(r), step6_word(f.get("Adversarial", ""))), []).append(r)
+        out.extend(("group", k, v) for k, v in g.items())
+        run.clear()
+    for b in blocks:
+        if b["type"] == "rec":
+            run.append(b)
+        else:
+            flush()
+            k = next((i for i, l in enumerate(b["lines"]) if re.match(r"^#{1,2}\s+Appendix\b", l, re.I)), None)
+            if k is None:
+                out.append(("prose", b)); continue
+            if any(l.strip() for l in b["lines"][:k]):  # the text before the heading is kept; the views end where the appendix begins
+                out.append(("prose", {"type": "prose", "lines": b["lines"][:k]}))
+            out.append(("appendix", {"type": "prose", "lines": b["lines"][k:]})); run.clear(); return out
+    flush()
+    return out
+
+
+
+GROUP_IDS = 6  # a group's title names its first members by id, then counts the rest
+
+
+def group_ids(members):
+    """A group's ids for its title, as a single card's title leads with its id: `VULN-062, VULN-1204`, or the first
+    GROUP_IDS and `+<n> more` — every card, single or grouped, opens with the VULN ids it holds."""
+    ids = [m["id"] for m in members]
+    return ", ".join(ids[:GROUP_IDS]) + (f" +{len(ids) - GROUP_IDS} more" if len(ids) > GROUP_IDS else "")
+
+
+def group_counts(seq):
+    """Groups per severity, as the view lays them out (a group never spans two severities)."""
+    out = {}
+    for x in seq:
+        if x[0] == "group":
+            out[x[1][0]] = out.get(x[1][0], 0) + 1
+    return out
+
+
+def group_word(n):
+    return f"{n} group" + ("" if n == 1 else "s")
+
+
+def render_grouped(blocks, title):
     recs = [b for b in blocks if b["type"] == "rec"]
     counts = {}
     for r in recs:
         counts[r["sev"]] = counts.get(r["sev"], 0) + 1
-    tiles = "".join(f'<div class="stat {s}"><div class="n">{counts.get(s,0)}</div><div class="l">{s.title()}</div></div>'
+    seq = groups_of(blocks)
+    ngroups = sum(1 for x in seq if x[0] == "group")
+    gcount = group_counts(seq)  # the tiles count findings, as the report's histogram does; a quiet line says how many groups
+    tiles = "".join(f'<div class="stat {s}"><div class="n">{counts.get(s,0)}</div><div class="l">{s.title()}</div>'
+                    f'<div class="g">{group_word(gcount.get(s, 0))}</div></div>'
                     for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") if counts.get(s))
     out = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width,initial-scale=1">',
            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">',
            f'<title>{html.escape(title)}</title><style>{CSS}\n{pyg_css()}</style></head><body><div class="wrap">',
-           f'<h1>{html.escape(title)}</h1><div class="sub">Triage view · {len(recs)} findings · generated from the report (counts from records)</div>',
+           f'<h1>{html.escape(title)}</h1><div class="sub">Grouped triage view · {len(recs)} findings in {ngroups} groups · '
+           f'a group is one severity, sink line, class and Step 6 verdict · generated from the report (counts from records)</div>',
            f'<div class="dash">{tiles}</div>']
-    for b in blocks:
-        if b["type"] == "prose":
-            doc = md_block(b["lines"])
+    for x in seq:
+        if x[0] == "appendix":
+            out.append(f'<section class="doc"><h2>Appendix</h2><p>The scan&#x27;s audit trail — disposition table, ledger, coverage, '
+                       f'pass logs — is in the report, {html.escape(title)}, and not repeated here.</p></section>')
+            continue
+        if x[0] == "prose":
+            doc = md_block(x[1]["lines"])
             if doc:
                 out.append(f'<section class="doc">{doc}</section>')
             continue
-        f, ev_lang, ev_code = rec_fields(b)
-        impact = f.get("Impact", f.get("Description", ""))
-        oneline = html.escape((impact[:150] + "…") if len(impact) > 150 else impact)
-        vchip = f'<span class="chip v {b["verdict"]}">{html.escape(b["verdict"].title())}</span>' if b["verdict"] else ""
-        meta_parts = [f'<span><b>{k}</b> {md_inline(f[k])}</span>' for k in ("CWE", "File", "Entry point", "Worker record") if f.get(k)]
-        body = [f'<div class="meta">{"".join(meta_parts)}</div>']
-        for lab in ("Description", "Impact"):
-            if f.get(lab):
-                body.append(f'<div class="field"><span class="lab">{lab}.</span> {md_inline(f[lab])}</div>')
-        if f.get("Flow"):
-            steps = [s.strip() for s in re.split(r"[→→]", f["Flow"]) if s.strip()]
-            body.append('<div class="field"><span class="lab">Flow</span><ol class="flow">' +
-                        "".join(f"<li>{md_inline(s)}</li>" for s in steps) + "</ol></div>")
-        for lab in ("Also at", "Context"):
-            if f.get(lab):
-                body.append(f'<div class="field"><span class="lab">{lab}.</span> {md_inline(f[lab])}</div>')
-        if ev_code is not None:
-            bar = html.escape(f.get("File", ev_lang or "evidence"))
-            body.append(f'<div class="ev"><div class="bar">{bar}</div><pre class="evcode">{highlight_code(ev_code, ev_lang, f.get("File"))}</pre></div>')
-        for lab, cls in (("Judge", ""), ("Adversarial", "adv"), ("Remediation", "rem")):
-            if f.get(lab):
-                body.append(f'<div class="callout {cls}"><div class="lab">{lab}</div>{md_inline(f[lab])}</div>')
-        if f.get("Blocked by"):
-            body.append(f'<div class="callout adv"><div class="lab">Blocked by</div>{md_inline(f["Blocked by"])}</div>')
-        if f.get("Reference"):  # last: what the finding was judged against, read after its remediation
-            body.append(f'<div class="field ref"><span class="lab">Reference.</span> {md_inline(f["Reference"])}</div>')
-        summ = (f'<span class="chip {b["sev"]}">{b["sev"].title()}</span> '
-                f'<strong>{html.escape(b["id"])} — {html.escape(b["cls"])}</strong> {vchip} '
-                f'<span class="oneline">{("— " + oneline) if oneline else ""}</span>')
-        out.append(f'<details class="tri {b["sev"]}"><summary>{summ}</summary><div class="body">{"".join(body)}</div></details>')
+        (sev, sink, cls, word), members = x[1], x[2]
+        summ, body, _ = card_body(members[0])
+        if len(members) == 1:
+            out.append(f'<details class="tri {sev}"><summary>{summ}</summary><div class="body">{body}</div></details>')
+            continue
+        rows = "".join(f'<tr><td>{html.escape(m["id"])}</td><td>{md_inline(rec_fields(m)[0].get("Entry point", ""))}</td>'
+                       f'<td>{md_inline(rec_fields(m)[0].get("Adversarial", ""))}</td></tr>' for m in members)
+        gsumm = (f'<span class="chip {sev}">{sev.title()}</span> <strong>{html.escape(group_ids(members))} — {html.escape(cls)} at {html.escape(sink)}</strong> '
+                 f'<span class="chip v">{html.escape(word)}</span> <span class="oneline">— {len(members)} findings</span>')
+        out.append(f'<details class="tri {sev}"><summary>{gsumm}</summary><div class="body">'
+                   f'<div class="field"><span class="lab">Representative.</span> {html.escape(members[0]["id"])} — the record below; '
+                   f'every member is in the table after it, its full record in the report.</div>{body}'
+                   f'<table><thead><tr><th>Finding</th><th>Entry point</th><th>Adversarial</th></tr></thead><tbody>{rows}</tbody></table>'
+                   f'</div></details>')
     out.append("</div></body></html>")
-    return "\n".join(out), recs, counts
+    return "\n".join(out), recs, counts, seq
+
+def md_cell(s):
+    """A value as one markdown table cell: no pipe, line break or tag survives to change the table or the page."""
+    return " ".join((s or "").split()).replace("\\", "\\\\").replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+
+def grouped_md(seq, report_name, n_recs):
+    """The grouped view in markdown: the report's other text as written, each group under a heading of its own form
+    (`### <SEVERITY> · …`, never a `[SEVERITY] VULN-` record heading), no completion sentinel."""
+    ng = sum(1 for x in seq if x[0] == "group")
+    o = [f"# Grouped view — {report_name}", "",
+         f"{n_recs} findings in {ng} groups. A group is one severity, sink line, class and Step 6 verdict; a group of several "
+         f"shows its first record and a table of every member. `{report_name}` is the checked record — its histogram counts "
+         "findings, this view counts groups.", ""]
+    # findings and groups per severity, as the html view's tiles show them: a plain line, never a heading
+    nf, ngs = {}, group_counts(seq)
+    for x in seq:
+        if x[0] == "group":
+            nf[x[1][0]] = nf.get(x[1][0], 0) + len(x[2])
+    sevs = [s_ for s_ in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") if nf.get(s_)]
+    if sevs:
+        o += ["Findings (groups) by severity: " + " · ".join(f"{s_.title()} {nf[s_]} ({group_word(ngs.get(s_, 0))})" for s_ in sevs) + ".", ""]
+    for x in seq:
+        if x[0] == "appendix":
+            o += ["## Appendix", "", f"The scan's audit trail — disposition table, ledger, coverage, pass logs — is in `{report_name}`, not repeated here.", ""]
+            continue
+        if x[0] == "prose":
+            o.extend(l for l in x[1]["lines"] if not l.startswith("<!-- LLM-SAST-COMPLETE") and not REC_HEAD.match(l))
+            continue
+        (sev, sink, cls, word), members = x[1], x[2]
+        first = members[0]
+        head = re.sub(r"^(?:#+ )?\**\[[^\]]+\]\**\s*", "", first["lines"][0])
+        if len(members) == 1:
+            o.append(f"### {sev} · {head}")
+            o.extend(first["lines"][1:])
+            continue
+        o.append(f"### {sev} · {group_ids(members)} — {cls} at {sink} · {word} · {len(members)} findings")
+        o.append("")
+        o.append(f"Representative {first['id']} — {head}")
+        o.extend(first["lines"][1:])
+        o.append("")
+        o.append("| Finding | Entry point | Adversarial |")
+        o.append("|---|---|---|")
+        for m in members:
+            f_m, _, _ = rec_fields(m)
+            o.append(f"| {md_cell(m['id'])} | {md_cell(f_m.get('Entry point', ''))} | {md_cell(f_m.get('Adversarial', ''))} |")
+        o.append("")
+    o.append(f"_Generated from `{report_name}` by report-to-triage-html.py: {n_recs} findings in {ng} groups._")
+    return "\n".join(o) + "\n"
 
 # --- self-check oracle (advisor): cards==headings, content preserved, tag allowlist, tiles-from-records ---
 ALLOWED = {"html", "head", "meta", "title", "style", "body", "div", "h1", "h2", "h3", "p", "span",
            "details", "summary", "pre", "code", "ol", "ul", "li", "strong", "em", "b", "br", "section",
            "h4", "hr", "table", "thead", "tbody", "tr", "th", "td"}
 
-def selfcheck(text, htmlout, blocks, recs):
+def selfcheck(text, htmlout, mdout, blocks, recs, seq):
     warns = []
     lines_ = text.split("\n"); fl = fenced_lines(lines_)
     n_head = sum(1 for i, ln in enumerate(lines_) if i not in fl and REC_HEAD.match(ln))  # fenced-aware, matches parse()
-    n_open = len(re.findall(r"<details class=\"tri", htmlout))
-    if n_open != len([b for b in blocks if b["type"] == "rec"]):
-        warns.append(f"cards({n_open}) != parsed records({len(recs)})")
-    if n_open != n_head:
-        warns.append(f"cards({n_open}) != report record-headings({n_head})")
+    members = [m for x in seq if x[0] == "group" for m in x[2]]
+    if len(members) != len(recs) or len(recs) != n_head:
+        warns.append(f"group members({len(members)}) / parsed records({len(recs)}) / report record-headings({n_head}) differ")
+    if len({id(m) for m in members}) != len(members):
+        warns.append("a record stands in two groups")
+    n_cards = len(re.findall(r"<details class=\"tri", htmlout))
+    if n_cards != sum(1 for x in seq if x[0] == "group"):
+        warns.append(f"cards({n_cards}) != groups({sum(1 for x in seq if x[0] == 'group')})")
     tags = set(t.lower() for t in re.findall(r"<([a-zA-Z][a-zA-Z0-9]*)", htmlout))
     foreign = tags - ALLOWED
     if foreign:
@@ -365,48 +525,72 @@ def selfcheck(text, htmlout, blocks, recs):
     nrm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
     hay = nrm(html.unescape(re.sub(r"<[^>]+>", " ", htmlout)))  # computed ONCE
     missing = 0
-    for b in recs:
-        f, _lang, ev = rec_fields(b)
+    for x in seq:
+        if x[0] != "group":
+            continue
+        f, _lang, ev = rec_fields(x[2][0])  # the representative: whole
         for v in f.values():
             nv = nrm(v)
             if nv and nv not in hay:
                 missing += 1
-        if ev:
-            ne = nrm(ev)
-            if ne and ne[:80] not in hay:
-                missing += 1
+        if ev and nrm(ev)[:80] not in hay:
+            missing += 1
+        for m in x[2]:  # every member: its id, entry point and Adversarial line
+            fm = rec_fields(m)[0]
+            for v in (m["id"], fm.get("Entry point", ""), fm.get("Adversarial", "")):
+                if nrm(v) and nrm(v) not in hay:
+                    missing += 1
     if missing:
-        warns.append(f"{missing} field/evidence values not found in output (possible dropped content)")
-    # the report's other text survives its markdown rendering whole: fence markers and, outside a fence, comment lines aside
+        warns.append(f"{missing} field/evidence values not found in the html (possible dropped content)")
     def shown(lines):
         fl = fenced_lines(lines)
         return "\n".join(l for k, l in enumerate(lines) if not FENCE.match(l) and (k in fl or not re.match(r"^\s*<!--.*-->\s*$", l)))
-    lost = sum(1 for b in blocks if b["type"] == "prose" and nrm(shown(b["lines"])) not in hay)
+    kept = [x[1] for x in seq if x[0] == "prose"]
+    lost = sum(1 for b in kept if nrm(shown(b["lines"])) not in hay)
     if lost:
-        warns.append(f"{lost} prose block(s) not found whole in output (possible dropped content)")
+        warns.append(f"{lost} prose block(s) not found whole in the html (possible dropped content)")
+    md_lines = mdout.split("\n"); md_fl = fenced_lines(md_lines)
+    sentinel_line = lambda l: re.match(r"^\s*<!--\s*LLM-SAST-COMPLETE(?:\s[^>]*)?\s*-->\s*$", l) is not None  # a line that IS one
+    last_ = next((l for l in reversed(md_lines) if l.strip()), "")
+    if any(REC_HEAD.match(l) or sentinel_line(l) for k, l in enumerate(md_lines) if k not in md_fl) or sentinel_line(last_):
+        warns.append("the grouped markdown holds a record heading or a completion sentinel (it would read as a report)")
+    ids_md = set(re.findall(VULN_ID, mdout))
+    lost_ids = [r["id"] for r in recs if r["id"] not in ids_md]
+    if lost_ids:
+        warns.append(f"{len(lost_ids)} finding id(s) missing from the grouped markdown")
     return warns
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("report"); ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("report"); ap.add_argument("-o", "--out", default=None, help="the grouped html (default: <report>.grouped.html)")
+    ap.add_argument("--md-out", default=None, help="the grouped markdown (default: <report>.grouped.md)")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
-    out = a.out or ((a.report[:-3] if a.report.endswith(".md") else a.report) + ".html")
-    if out.lower().endswith(".md") or os.path.realpath(out) == os.path.realpath(a.report):
-        sys.exit("refusing: the output must not be a .md file or the report itself (a .md would be read back as a report)")
+    if a.report.endswith(".grouped.md"):
+        sys.exit("refusing: a .grouped.md is a view, not a report")
+    stem = a.report[:-3] if a.report.endswith(".md") else a.report
+    out = a.out or (stem + ".grouped.html"); mdo = a.md_out or (stem + ".grouped.md")
+    same = lambda x: os.path.realpath(x) == os.path.realpath(a.report)
+    if out.lower().endswith(".md") or same(out):
+        sys.exit("refusing: the html output must not be a .md file or the report itself (a .md would be read back as a report)")
+    if not mdo.endswith(".grouped.md") or same(mdo):
+        sys.exit("refusing: the markdown output must end in .grouped.md and not be the report itself")
     try:
         text = open(a.report, encoding="utf-8", errors="replace").read()
     except OSError as e:
         sys.stderr.write(f"skip (cannot read): {a.report}: {e}\n"); sys.exit(2)
     blocks = parse(text)
-    htmlout, recs, counts = render(blocks, os.path.basename(a.report))
+    htmlout, recs, counts, seq = render_grouped(blocks, os.path.basename(a.report))
+    mdout = grouped_md(seq, os.path.basename(a.report), len(recs))
     open(out, "w", encoding="utf-8").write(htmlout)
-    w = selfcheck(text, htmlout, blocks, recs)
+    open(mdo, "w", encoding="utf-8").write(mdout)
+    w = selfcheck(text, htmlout, mdout, blocks, recs, seq)
     # Evidence blocks that came out colored, of all rendered: the selfcheck cannot see a block left plain
     pres = re.findall(r'<pre class="evcode">(.*?)</pre>', htmlout, re.S)
     colored = sum(1 for x in pres if "<span class=" in x)
-    print(f"{os.path.basename(a.report)}: {len(recs)} findings {dict(sorted(counts.items(), key=lambda kv: SEV_ORDER.get(kv[0],9)))}"
-          f" highlight={'pygments' if PYGMENTS else 'plain'} colored {colored}/{len(pres)} evidence blocks -> {out}"
+    ng = sum(1 for x in seq if x[0] == "group")
+    print(f"{os.path.basename(a.report)}: {len(recs)} findings in {ng} groups {dict(sorted(counts.items(), key=lambda kv: SEV_ORDER.get(kv[0],9)))}"
+          f" highlight={'pygments' if PYGMENTS else 'plain'} colored {colored}/{len(pres)} evidence blocks -> {out} + {mdo}"
           + (f"  WARN: {'; '.join(w)}" if w else "  ok"))
     if a.check and w:
         sys.exit(1)

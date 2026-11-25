@@ -7,7 +7,7 @@ description: >
   code review of any language or framework.   Covers 106 vulnerability classes across web, API, auth, mobile, cloud/infrastructure, AI/LLM, and logic layers.
   Accepts optional tagged arguments, e.g. "llm-sast-scanner adv=critical,high" for adversarial validation.
 metadata:
-  version: "1.51.11"
+  version: "1.51.12"
   domain: application-security
   references: 106 vulnerability knowledge bases
 ---
@@ -201,7 +201,7 @@ Determine:
 - Language(s) and framework(s) in use
 - User's goal: quick scan, deep audit, specific vuln class, or full report
 - Enumerate the `context/` directory: any `*.md` files there are **external context** describing out-of-repo systems the code interacts with, and are **always loaded** (see Step 2 → "External Context"). An empty `context/` is a no-op.
-- **Exclude the scanner's own artifacts from scope** — they are tool output, not code under review: the `.llm-sast-scanner-cache/` directory (architecture-threat-model.md, project-memory.md, scope-manifest.txt, `*-results.md`, final-report.md) and any reports, `sast_report-*.md` or `<repo>_sast_report-*.md` (and the `<repo>_sast_report-<timestamp>.html` views written beside them — that exact name, never other `.html` files, which are source). On a git target these are normally git-ignored; on a **non-git** target nothing hides them, so drop them explicitly or the sweep will read its own memory/results/reports back in as "source" and inflate the coverage denominator.
+- **Exclude the scanner's own artifacts from scope** — they are tool output, not code under review: the `.llm-sast-scanner-cache/` directory (architecture-threat-model.md, project-memory.md, scope-manifest.txt, `*-results.md`, final-report.md) and any reports, `sast_report-*.md` or `<repo>_sast_report-*.md` (and the `<repo>_sast_report-<timestamp>.grouped.html` and `.grouped.md` views written beside them — those exact names, never other `.html` or `.md` files, which are source). On a git target these are normally git-ignored; on a **non-git** target nothing hides them, so drop them explicitly or the sweep will read its own memory/results/reports back in as "source" and inflate the coverage denominator.
 - **Skipping anything else — name the source file, or keep it.** A file leaves the coverage set ONLY when you can name the in-scope file its security-relevant content is **derived from**; record that path beside the exclusion. Nothing to name → it stays in scope.
   - *Derived, and the source is in scope → skip*: `dist/`/`build/` bundles and minified assets (source in `src/`), ORM migration snapshots (e.g. a `meta/` or `snapshots/` directory beside the migrations, derived from the `.sql` migrations), generated clients/stubs from a checked-in schema or IDL (`*.pb.go`, `*_pb2.py`, OpenAPI/GraphQL codegen output).
   - *Nothing else expresses it → keep, whatever its size, generator, or authorship*: **lock files** (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Gemfile.lock`, `poetry.lock`, `go.sum`, `Cargo.lock`) — the manifest holds no resolved URLs, registry hosts, or integrity hashes, so dependency-confusion, plaintext-registry, and integrity findings exist ONLY in the lock file; vendored or committed third-party code that ships; `.sql` migrations (grants, RLS policies, triggers, definer functions); IaC and CI/CD config.
@@ -902,7 +902,9 @@ After individual findings are confirmed, check whether two or more **CONFIRMED**
 
 When producing a full report, write to a user-specified path when one is given, else to `<repo>_sast_report-<timestamp>.md`
 (`<timestamp>` from `date +%Y-%m-%d_%H-%M-%S`, `<repo>` what the full-scan-loop skill's STEP 1 `repo:` command prints), with
-its `.html` view beside it from `python3 <this skill's directory>/report-to-triage-html.py <that file>`. Every finding under Critical
+its two grouped views beside it, `<that name>.grouped.html` and `<that name>.grouped.md` with the report's `.md` replaced, both
+from `python3 <this skill's directory>/report-to-triage-html.py <that file>` — views of the report, never reports themselves,
+never counted, listed or read back as one. Every finding under Critical
 through Informational is one Finding Format record; the record count under each heading is what the histogram
 reports. The header's `<model>` is the model the runtime states for the session that writes the report — the
 `You are powered by …` line of the system prompt, or the runtime's model setting — copied verbatim: the exact
