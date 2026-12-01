@@ -5,7 +5,7 @@ description: >
   "llm-sast-scanner-full-scan-loop <dir> [adv=critical,high,medium] [new-scan]" where <dir> is the target
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
 metadata:
-  version: "2.30.11"
+  version: "2.30.13"
   domain: application-security
   wraps: llm-sast-scanner-convergence-loop
 ---
@@ -847,7 +847,8 @@ contains that expression verbatim; (3) `first-line tags` — every body block's 
 ending `[CONFIRMED]` or `[LIKELY]`; (4) `merges with a different entry point` — the number of `merged` rows whose entry point, sink `file:line` or class differs from their target body row's, required to be 0,
 a duplicate the writer judged under the **Duplicates** rule aside — its `duplicate candidate:` line `merged into` the kept row, a
 hop merge's (one entry point, one record's sink a hop on the other's `Flow:` line) among them, a record whose listed pair
-partner is merged into the kept row's block along that partner's own pair among them too (`through a pair partner <n>`),
+partner is merged into the kept row's block on a merge this item allows by itself — any of these, never through a
+partner of its own — among them too (`through a pair partner <n>`),
 the lower worker severity merged and, across keys, the kept block's `Also:` line and the merged key no ledger row of the copy —
 and a group overlap aside — one class and entry point, as each record's own `Entry point:` names it too, the merged
 record's sink on the kept block's group line (the kept record's `Also at:` line and those of the records of its class
@@ -1166,9 +1167,13 @@ line — the second start is not a repair. Part A is everything that writes a ta
 WORKER RECORD ACCOUNTING with its identity check, every merge, STEP X, STEP Y, the BURIED-SINK AUDIT's promotions and
 the continuity join — and then the writer returns: it writes no verdict cell, no block, no report and nothing under
 `.llm-sast-scanner-cache/reviews/`, runs no recheck, and never runs `--review-batches`, which is the session's, run
-after part A returns; a review file a writer wrote is set aside at the cut and never read. Part B keeps part A's
-`disposition-table.md`, continuity join line and `continuity-join.md` as they stand — never rebuilt, deleted or joined again, the rule that
-deletes a table found in the cache speaking of an earlier run's — and writes nothing under `reviews/`: each batched
+after part A returns; a review file a writer wrote is set aside at the cut and never read. Part B never rebuilds,
+deletes or joins again part A's `disposition-table.md`, continuity join line and `continuity-join.md` — the rule that
+deletes a table found in the cache speaking of an earlier run's does not reach them — and what it writes into them is
+exactly three things: each batched row's verdict cell, as below; for every row its review withdrew that the join lists,
+the join's correction — ` → corrected <n> at <time>` appended to the join line and, in `continuity-join.md`, that line
+with the corrected ids under it; and each cell its Writer self-check's recheck names, set as that line's `fix:` gives
+it. It writes nothing under `reviews/`: each batched
 row's verdict cell is its review record's `Verdict cell:` copied verbatim, and its block's `Adversarial:` line that
 cell, ` — ` and the record's `Rationale:` copied verbatim; a `WITHDRAWN — <guard file:line>: <reason>` cell makes the
 row `withdrawn`, its cell `n/a` and its appendix line `withdrawn: <worker record> — Step 6: <guard file:line>:
@@ -1841,8 +1846,11 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
 - Routed hand-offs (STEP Y): one line per hand-off — source lens/partition, target, the item, and its
   disposition. Then `routed: <count>`.
 - Ledger sink caller enumeration (STEP 2a): one row per ledger sink — sink `file:line`, the partition that
-  owned it, each entry point traced to with its hop chain, which were already reported, and which are new.
-  Then `new entry points: <count>`. State `ledger empty` if there was no ledger to trace against. At an unchanged
+  owned it, each entry point traced to with its hop chain, which were already reported, and which are new — the
+  entry points and their labels as `python3 .llm-sast-scanner-cache/recheck.py --step2a` prints them (`previously
+  reported`, `newly traced`, `prior report only`; two runs name one entry point in different forms, so the labels are
+  never decided by comparing the text), each with the hop chain its worker's row gives.
+  Then `new entry points: <count>`, the count that command prints. State `ledger empty` if there was no ledger to trace against. At an unchanged
   commit whose workers wrote `ledger refuted:` lines at open keys no row of another disposition holds, the Same-commit carry's
   `refuted:` lines and `refutations: <count>` follow.
 - Duplicate candidates (the **Duplicates** rule): one `duplicate candidate:` line per pair recheck item (48) lists and per
@@ -2583,6 +2591,11 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   repair that merged most of them along their own pairs found a few with no answer the table could bear, a record of
   one key whose same-key partner was merged across classes. The cut now names each refused row's listed pairs for
   part A to judge, and item (4) reads a merge through a partner as one finding's.
+- **A partner's own merge may stand on any route item (4) allows, because a cut named the block a partner had joined
+  by a route other than a listed pair and item (4) then refused the merge it had named** — it read the partner's merge only as a
+  listed pair with the kept record, so the repair that followed the cut's fix could never satisfy it. Item (4) now reads
+  the partner's own merge by its own verdict, whatever the route and never through a partner of its own, and the cut
+  names only such a partner's block.
 - **A hop merge needs no listed pair because two lenses often report one missing check at two points of one request
   path,** where the route lacks the check and where the downstream call trusts what it let through, and the pair list
   keys on one sink: such records stayed apart, and a writer that merged them had no line the recheck would accept.

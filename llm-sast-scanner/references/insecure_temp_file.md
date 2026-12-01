@@ -1,6 +1,6 @@
 ---
 name: insecure_temp_file
-version: "0.2"
+version: "0.3"
 description: Insecure temporary file creation — predictable names, race windows, world-readable paths (CWE-377)
 ---
 
@@ -92,9 +92,9 @@ fs.writeFileSync(file, "content");
 
 ### Java (manual review)
 
-**NOTE**: `File.createTempFile(...)` atomically creates a private, randomly named file — generally acceptable; not the primary insecure pattern. Flag legacy/insecure variants instead: predictable names, `tmpnam`/`mktemp`, world-readable umask, or name-then-open TOCTOU races.
-**VULN**: `File.createTempFile("prefix", ".suffix")` with delayed open and no restrictive `PosixFilePermissions` on multi-user hosts — lower severity; prefer flagging predictable-name or name-then-open patterns.
-**SAFE**: `Files.createTempFile(...)` with `PosixFilePermissions.asFileAttribute(OWNER_READ, OWNER_WRITE)` and immediate use inside try-with-resources.
+**NOTE**: `File.createTempFile(...)` creates a randomly named file atomically, but **not a private one**: on POSIX systems its permissions come from the process umask (`rw-r--r--` under the common `022`), and the default temporary directory is typically `/tmp` or `/var/tmp` (a per-user directory on some platforms), where other local users can read it. The NIO `Files.createTempFile` / `Files.createTempDirectory` create owner-only files and directories (`rw-------` / `rwx------`) on POSIX even with no attribute argument. A temporary *directory* made by `File.createTempFile` + `delete()` + `mkdir()` gets umask permissions (`rwxr-xr-x`) and a window between the two calls in which another user can claim the path. Also flag predictable names, `tmpnam`/`mktemp`, and name-then-open races.
+**VULN**: `File.createTempFile(...)`, or the `delete()` + `mkdir()` directory idiom, holding sensitive content — exports, credentials, decrypted or uploaded documents — in a temporary directory other local users can reach. Low when the content is non-sensitive scratch data.
+**SAFE**: `Files.createTempFile(...)` / `Files.createTempDirectory(...)` (owner-only on POSIX by default; an explicit `PosixFilePermissions.asFileAttribute(OWNER_READ, OWNER_WRITE)` is the same), used promptly and deleted in `finally` or try-with-resources; or a directory private to the service.
 
 ## Common False Alarms
 

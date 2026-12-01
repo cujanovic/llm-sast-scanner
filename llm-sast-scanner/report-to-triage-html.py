@@ -175,6 +175,15 @@ def pyg_css():
         light.append(",".join(":root:not([data-theme=dark]) .evcode ." + c for c in sorted(cls)) + "{color:" + lt + "}")
     return "\n".join(dark) + "\n@media(prefers-color-scheme:light){" + "\n".join(light) + "}"
 
+def colour_classes():
+    """The token classes `pyg_css` gives a colour, the same reading of TOKEN_GROUPS: an empty set without Pygments."""
+    try:
+        from pygments.token import STANDARD_TYPES, string_to_tokentype
+    except Exception:
+        return set()
+    groups = [string_to_tokentype(p) for p, _, _ in TOKEN_GROUPS]
+    return {cls for ttype, cls in STANDARD_TYPES.items() if cls and any(ttype in g for g in groups)}
+
 def md_inline(s):  # minimal, safe: escape then re-enable only `code` spans and **bold**
     s = html.escape(s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
@@ -587,7 +596,8 @@ def main():
     w = selfcheck(text, htmlout, mdout, blocks, recs, seq)
     # Evidence blocks that came out colored, of all rendered: the selfcheck cannot see a block left plain
     pres = re.findall(r'<pre class="evcode">(.*?)</pre>', htmlout, re.S)
-    colored = sum(1 for x in pres if "<span class=" in x)
+    # a block counts when a token in it is one the palette colours: whitespace, names and punctuation get spans too
+    colored = sum(1 for x in pres if set(re.findall(r'<span class="([^"]+)"', x)) & colour_classes())
     ng = sum(1 for x in seq if x[0] == "group")
     print(f"{os.path.basename(a.report)}: {len(recs)} findings in {ng} groups {dict(sorted(counts.items(), key=lambda kv: SEV_ORDER.get(kv[0],9)))}"
           f" highlight={'pygments' if PYGMENTS else 'plain'} colored {colored}/{len(pres)} evidence blocks -> {out} + {mdo}"

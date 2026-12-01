@@ -1,6 +1,6 @@
 ---
 name: xss
-version: "0.9"
+version: "0.11"
 description: XSS testing covering reflected, stored, DOM-based, blind (out-of-band stored), mutation XSS (mXSS — sanitizer-vs-browser parser differential, SVG/MathML namespace confusion, post-sanitization reactive re-clone via customizable-select `<selectedcontent>`/custom elements), Markdown-rendering (link/image URI scheme injection), Dart `Element.html`, Rails Simple Form label/hint/error `html_safe` marking, cookie→CSP-nonce/HTML reflection (cookie XSS / cookie tossing), and script-safe-but-style-permissive sanitizer residue (inline-`style`/CSS overlay content-spoofing / credential-phishing UI redress without an iframe) vectors with CSP bypass techniques
 ---
 
@@ -146,6 +146,19 @@ res.send(`<script>location = new URLSearchParams(location.search).get('redirect_
 ```
 
 **SAFE**: parse the value **once** server-side and pass the *parsed/validated* value to the client (embed it as data, don't re-parse the raw URL in JS); validate against an exact allowlist; never let a client-side parser re-derive a security-relevant value from `location.search`/`location.hash`. **Grep seeds**: `app.set('query parser'`, `qs.parse`, client `URLSearchParams(location.search)`/`location.hash` used for `location =`/redirect/`innerHTML` after a server-side check on the same param.
+
+**A navigation is not a guard — queued work survives it.** A check that answers a rejected value by navigating away (`location.replace(…)`, `location.assign(…)`, `location.href = …`) neither ends the running task nor cancels work the page already queued: timers, promise and `fetch` callbacks, message and event listeners still run against the current document, and a navigation answered with no content (204/205) or a download leaves that document in place. A sink fed the untrusted value by work queued before the check is therefore reached whatever the check rejects. Rate it as DOM XSS at that sink, and do not dispute or downgrade it on whether the queued callback runs before a new page commits: the navigation waits on a network response and may never replace the page. The server-side counterpart — a redirect that does not stop the handler — is in `privilege_escalation.md`.
+
+```javascript
+// VULN — the render is queued first; navigating away does not cancel it
+setTimeout(() => { out.innerHTML = `<b>${term}</b>`; }, 0);
+if (!/^[\w\s-]{1,40}$/.test(term)) { location.replace('/login'); }
+
+// SAFE — check before queuing anything with the value (or clearTimeout / abort the queued work before navigating),
+// and write untrusted text as text
+if (!/^[\w\s-]{1,40}$/.test(term)) { location.replace('/login'); }
+else { setTimeout(() => { out.textContent = term; }, 0); }
+```
 
 ### Cookie XSS (cookie → HTML / CSP nonce reflection)
 
@@ -646,6 +659,7 @@ A barrier that is *present but not contextual output encoding* does not make a r
 - **Blocklist of specific tags/attributes** — enumerating bad tags misses the rest; only allowlist sanitization (DOMPurify/sanitize-html with empty/strict config) or contextual encoding is reliable.
 - **Length truncation / trimming**, **HTML-escaping in the wrong context** (HTML-escape applied to a value placed in a JS string, URL, or event handler) — context mismatch ≠ safe.
 - **Alphabetic / character-class stripping only** — `replace(/[a-zA-Z]/g,'')`, `preg_replace('/[a-z]/i','')`, or similar letter/tag denylist on the value that still reaches an HTML/JS/attr sink is not encoding; numeric entities, non-ASCII homoglyphs, or a loosened cap can restore handler/tag names. **SAST signal**: letter/class strip on the same variable interpolated into `value="…"`, `innerHTML`, or inline `<script>` — keep **Likely Vulnerable** on the sink; do not clear because exploitation looks impractical under one length cap.
+- **Equals / slash / whitespace stripping** — removing `=`, `/` and whitespace so that no attribute, event handler or closing tag can be written does not cap the impact at markup, content or CSS injection: element-only markup has executed script in current browsers with none of those characters, in ordinary page parsing and, in some engines, through `innerHTML` (whose parser-inserted scripts are otherwise prevented from running). Rate it as XSS with script execution, not as content spoofing; the fix is contextual encoding or `textContent`, not a longer character list.
 
 ## Common False Alarms
 

@@ -1,6 +1,6 @@
 ---
 name: information_disclosure
-version: "0.7"
+version: "0.8"
 description: Information disclosure testing covering error messages, debug endpoints, request-supplied debug switches, metadata leakage, source exposure, and serialization-redaction bypass / excessive data exposure (denylist as_json/toJSON failing open, Go pointer-receiver MarshalJSON skipped on by-value encode, malformed Go JSON omission tags)
 ---
 
@@ -30,6 +30,7 @@ Leaked information acts as a force multiplier for attackers — it maps the code
 - Stack traces: absolute paths, class/method names, framework versions, developer emails
 - Template engine probes: `{{7*7}}`, `${7*7}` identify templating stack
 - JSON/XML parsers: type mismatches leak internal model names
+- **Parse and conversion errors that quote the value**: many standard parse and convert calls put the rejected value in the error text — Python `int()`/`float()`/`datetime.strptime`, Java `Integer.parseInt`/`UUID.fromString`/`new URI`, Go `strconv` parsers/`time.Parse`/`url.Parse` — and a JavaScript `new URL` error keeps it in its `input` property, so serializing the error object (`JSON.stringify({ error: err })`, `res.json(err)`) sends it as well. When the parsed value is one the reader may not see — a stored credential, a connection string with its password, a signing token, another tenant's field — returning that error to a reader (`str(e)`, `err.Error()`, `e.getMessage()`) discloses it, though it reads like a generic parse error — report it when the value is not the requester's own input and the reader is less privileged than whoever set it. Writing that error to a log puts the value wherever the log goes (*Error-Logging Boundary*). Not every call echoes (Python `json.loads`, Go `json.Unmarshal` and Rust `str::parse` do not; JavaScript `JSON.parse` only for some errors), so read what that call's error text holds.
 
 ### Resource-load error/crash oracle (file existence / path / OS)
 
@@ -156,7 +157,7 @@ Server-side rendering ships the server's precomputed state to the browser by **i
 ## Common False Alarms
 
 - Intentional public docs or non-sensitive metadata with no exploit path
-- Generic errors with no actionable details
+- Generic errors with no actionable details — a parse or conversion error is not generic when its text quotes a value the reader is not entitled to (*Errors and Exceptions*)
 - Redacted fields that do not change differential oracles
 - Version banners with no exposed vulnerable surface and no chain
 - Owner-visible-only details that do not cross identity/tenant boundaries

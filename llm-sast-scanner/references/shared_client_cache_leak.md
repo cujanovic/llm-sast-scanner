@@ -1,6 +1,6 @@
 ---
 name: shared_client_cache_leak
-version: "0.9"
+version: "0.10"
 description: >-
   Cross-user / cross-tenant data leakage via shared client caches, request deduplication/coalescing, mutable-auth
   singletons, shared cookie jars, pooled-connection or thread-local reuse, reused pooled buffers/objects not reset
@@ -46,7 +46,7 @@ The canonical trigger:
 ## Root-Cause Sub-Classes
 
 1. **In-flight request deduplication / coalescing** — concurrent identical operations are merged into one upstream call; the winner's auth is used, all callers get the winner's data. Also at the **GraphQL federation-router / API-gateway** layer (WunderGraph **Cosmo Router** `enable_single_flight` / `enable_inbound_request_deduplication`; **Apollo Router** query deduplication): the dedup key is `operation + variables + a hash of the DECLARATIVELY-FORWARDED headers`, computed **before** the origin/coprocessor hook runs — so any per-user/tenant identity injected *after* the key is built (a Cosmo `EnginePreOriginHandler.OnOriginRequest` header, an Apollo Router coprocessor/rhai header, or identity carried in a header that isn't in the forwarded set) is **not in the key**. Two concurrent callers with the same operation shape then collide and one caller's subgraph response (and PII) is served to the other. The router normally **auto-disables** dedup when such a hook is registered; `force_enable_single_flight` / `force_enable_inbound_request_deduplication` override that safety.
-2. **Response / object cache keyed without identity — or without the destination authority** — an authenticated response or per-user object is stored under a key that omits identity, then replayed to others. **The same failure occurs when the key omits *where the response came from*.** A cache or de-duplicator installed on a client that can reach **more than one destination** must carry the resolved destination authority (scheme + host + port) in its key; a key literal of `{ method, path, headers }` with no host makes every host that shares a path collide, so a response from an attacker-chosen destination is served for a request to a trusted one. Signals: a `makeCacheKey`/`cacheKeyFor`-style function returning method/path/headers only; a cache or dedup interceptor (`interceptors.cache()`, `interceptors.deduplicate()`, or any `dispatch`-wrapping equivalent) attached to a shared multi-destination client; a destination taken from caller-supplied request metadata instead of the client's own authoritative destination. The safe form puts the resolved destination in the key and **fails closed** — refuse to cache when no authoritative destination is available, rather than keying without one. Includes server-side GraphQL/HTTP response caches whose `sessionId`/scope is missing or mis-set (e.g. a `PRIVATE` response cached without a per-user session key, so all logged-in callers share one entry).
+2. **Response / object cache keyed without identity — or without the destination authority** — an authenticated response or per-user object is stored under a key that omits identity, then replayed to others. **The same failure occurs when the key omits *where the response came from*.** A cache or de-duplicator installed on a client that can reach **more than one destination** must carry the resolved destination authority (scheme + host + port) in its key; a key literal of `{ method, path, headers }` with no host makes every host that shares a path collide, so a response from an attacker-chosen destination is served for a request to a trusted one. Signals: a `makeCacheKey`/`cacheKeyFor`-style function returning method/path/headers only; a cache or dedup interceptor (`interceptors.cache()`, `interceptors.deduplicate()`, or any `dispatch`-wrapping equivalent) attached to a shared multi-destination client; a destination taken from caller-supplied request metadata instead of the client's own authoritative destination. The safe form puts the resolved destination in the key and **fails closed** — refuse to cache when no authoritative destination is available, rather than keying without one. Includes server-side GraphQL/HTTP response caches that store per-user data under a shared key: in Apollo Server's `responseCachePlugin`, PUBLIC entries (the default scope) are shared by every caller whatever `sessionId` returns, so a per-user field with a positive max age — from its own hint or inherited from a default max age — is served to other callers; a `sessionId` that returns the same value for every signed-in caller collapses PRIVATE entries into one; a PRIVATE hint with no `sessionId` hook is not cached at all.
 3. **Shared client carrying per-request auth as mutable instance state** — `client.defaults.headers`/`setToken()`/an interceptor field is mutated per request on a singleton; under concurrency requests read each other's token (or the wrong response). Also a **shared cookie jar** (`Session.cookies`, a shared `CookieJar`/cookiejar) that persists one user's `Set-Cookie`/session cookie and replays it on another caller's request.
 4. **Pooled connection / thread-local reuse** — a DB/HTTP connection or a `ThreadLocal`/`contextvar` retains identity/session state (role, `SET`/`SET ROLE`/`search_path`, RLS `SET app.current_tenant`, temp tables/creds, "current user") from a previous user of the pool/thread. Transaction-pooled proxies (e.g. PgBouncer `pool_mode=transaction`) silently leak session-level `SET`s to the next client unless `SET LOCAL` is used.
 5. **Module-global / static request state** — a global/static variable is assigned the "current user/request" and read by concurrent requests. In **warm serverless** runtimes (Lambda/Cloud Functions/Azure Functions) module-scope state persists across invocations, so global per-user/per-tenant data leaks to later invocations on the same warm instance.
@@ -228,13 +228,20 @@ export function getQueryClient() {
 // SWR: the same applies to a hoisted global `cache` / <SWRConfig provider> reused server-side — scope per request.
 ```
 
-**Server-side GraphQL/HTTP response cache without a per-user session key**
+**Server-side GraphQL/HTTP response cache that stores per-user data under a shared key**
 ```ts
-// VULN — response cache enabled but no sessionId; a PRIVATE/per-user response is shared across callers
-// (or all logged-in users collapse into one bucket). e.g. Apollo Server responseCachePlugin.
-responseCachePlugin()                                   // no sessionId → identity not in the cache key
-// SAFE — derive a per-user session key so PRIVATE entries are partitioned by identity.
+// VULN — a per-user field cached at the default PUBLIC scope. PUBLIC entries are shared by every caller;
+// a per-user sessionId does not partition them (it keys PRIVATE entries only). e.g. Apollo Server responseCachePlugin.
+type Query { myOrders: [Order] @cacheControl(maxAge: 60) }        // no scope → PUBLIC
 responseCachePlugin({ sessionId: (ctx) => ctx.request.http?.headers.get('authorization') ?? null })
+// VULN — a sessionId that returns one value for every signed-in caller collapses PRIVATE entries into one.
+responseCachePlugin({ sessionId: async (ctx) => (ctx.contextValue.viewer ? 'logged-in' : null) })
+// VULN — a default max age makes every un-hinted per-user field cacheable at PUBLIC scope.
+ApolloServerPluginCacheControl({ defaultMaxAge: 60 })
+// SAFE — PRIVATE scope plus a per-user sessionId, or no caching of per-user fields (maxAge 0, or shouldWriteToCache).
+type Query { myOrders: [Order] @cacheControl(maxAge: 60, scope: PRIVATE) }
+responseCachePlugin({ sessionId: (ctx) => ctx.request.http?.headers.get('authorization') ?? null })
+// NOT a leak — a PRIVATE hint with no sessionId hook is not cached at all.
 ```
 
 **Shared cookie jar on a singleton client persists a user's session cookie**
@@ -924,7 +931,7 @@ Quick lookup of widely-used HTTP/GraphQL/SDK clients and the **exact shared-stat
 - **Isolate connection-bound auth.** For NTLM/Kerberos/Negotiate or mTLS, keep a connection/handler (or connection group) per identity; never enable `UnsafeAuthenticatedConnectionSharing` in a multi-identity process. For gRPC use per-call `CallCredentials`, not channel-level creds, when callers differ.
 - **Thread context explicitly.** Propagate identity via `ctx`/`contextvars`/`AsyncLocalStorage.run()`/Reactor `Context`/`DelegatingSecurityContext*` correctly; never use `SecurityContextHolder` `MODE_INHERITABLETHREADLOCAL` with thread pools; don't read async-context after an `await` that could run another request.
 - **Keep serverless per-request state inside the handler.** In warm runtimes, module scope is shared across invocations/tenants — reserve it for stateless clients/pools only; use a tenant-isolation mode when caching per-tenant state is required.
-- **Cache only non-identity/public data** in process-wide caches; per-user/per-tenant data → request-scoped or identity-keyed (include `tenantId` at *every* caching layer: app cache, ORM L2/query cache, Redis/Memcached namespace, response cache `sessionId`).
+- **Cache only non-identity/public data** in process-wide caches; per-user/per-tenant data → request-scoped or identity-keyed (include `tenantId` at *every* caching layer: app cache, ORM L2/query cache, Redis/Memcached namespace, response cache: per-user fields PRIVATE with a per-user `sessionId`, never PUBLIC with a positive max age).
 - **Isolate headless render jobs.** Don't reuse one `Browser`/persistent context across tenants while relying on cookie/storage clearing — render each job in a fresh ephemeral `BrowserContext` (or a fresh browser process) and destroy it afterward; block Service Worker registration for untrusted pages and disable the disk/DNS cache so job N cannot intercept job N+1's render.
 
 ## Business Risk

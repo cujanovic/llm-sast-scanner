@@ -1,7 +1,7 @@
 ---
 name: denial_of_service
-version: "0.6"
-description: Denial of Service detection — vulnerable code patterns for ReDoS, XML bomb, Zip bomb, resource exhaustion, unbounded operations, missing rate/size limits, uncapped request bodies buffered before the handler, attacker-sized writes to persistent logs (CWE-779), Java exposed-monitor lock DoS (public static synchronized / locking on Class or this), and panic/abort/uncaught-exception crashes reachable from untrusted input (memory-safe languages — Rust unwrap/expect/index/overflow, Go type-assertion/nil-map/index, CWE-248)
+version: "0.8"
+description: Denial of Service detection — vulnerable code patterns for ReDoS, XML bomb, Zip bomb, resource exhaustion, unbounded operations, missing rate/size limits, uncapped request bodies buffered before the handler, attacker-sized writes to persistent logs (CWE-779), path-per-element amplification in recursive request-data walkers (key length × element count), Java exposed-monitor lock DoS (public static synchronized / locking on Class or this), and panic/abort/uncaught-exception crashes reachable from untrusted input (memory-safe languages — Rust unwrap/expect/index/overflow, Go type-assertion/nil-map/index, CWE-248)
 ---
 
 # Denial of Service (DoS)
@@ -298,6 +298,50 @@ for (String key : request.getParameterNames()) {
 // parse_str() or $_POST with many colliding parameter names
 ```
 
+### Path-per-element amplification in recursive input walkers
+
+A walk over request-derived nested data that builds, **for every element**, a fresh string holding all of its ancestors' key bytes — `prefix + key + "."` passed down a recursion, or a full dotted path joined per element — costs **key length × element count**, not input size. One very long key over many tiny elements is enough: a body of B bytes buys about B²/8 bytes of copying (a 100 KB body ≈ 1.25 GB, a 16 KB one ≈ 32 MB), so a body limit in the usual megabyte range does not bound it. Walkers installed as global request middleware — trimming, empty-to-null conversion, sanitizing, redaction, audit or change logging — run before routing and authentication, so one unauthenticated request can hold a worker for seconds to minutes.
+
+Flag it when all three hold:
+1. the walk recurses over request-derived maps/arrays whose **keys the caller chooses** (JSON, form or query bodies, uploaded documents);
+2. each element gets a new string containing its ancestors' key bytes, or work proportional to them (hashing it, matching it, using it as a map key);
+3. no per-request budget bounds the cumulative path bytes — or the key length and the element count — before or during the walk.
+
+Python, Ruby, Go and Rust copy at the concatenation (`prefix + k + "."`, `prefix+k+"."`, `format!("{prefix}{k}.")`). Some JavaScript engines defer the copy (they build rope strings), so in JS the cost can land where the path is hashed, used as an object/`Map`/`Set` key or matched — `skip.has(path)`, `seen[path] = …` — rather than at the `+`; rate the walk by where the path is used.
+
+```python
+# VULN — the full path is rebuilt for every element, then hashed for the skip-list lookup
+def clean(data, prefix=""):
+    items = data.items() if isinstance(data, dict) else enumerate(data)
+    for key, value in items:
+        path = f"{prefix}{key}"
+        if isinstance(value, (dict, list)):
+            clean(value, path + ".")
+        elif isinstance(value, str) and path not in SKIP:
+            data[key] = value.strip()
+
+# SAFE — the same walk, charging every path it builds to a per-request budget: past the cap the request is
+# rejected. (Or carry the path as a list of segments and match on the segment the rule needs — no string grows.)
+def clean(data, prefix="", budget=None):
+    budget = [MAX_PATH_BYTES] if budget is None else budget
+    items = data.items() if isinstance(data, dict) else enumerate(data)
+    for key, value in items:
+        budget[0] -= len(prefix) + len(str(key))
+        if budget[0] < 0:
+            raise RequestTooLarge("input keys too large")
+        path = f"{prefix}{key}"
+        if isinstance(value, (dict, list)):
+            clean(value, path + ".", budget)
+        elif isinstance(value, str) and path not in SKIP:
+            data[key] = value.strip()
+```
+
+### Output amplification from separately capped inputs
+
+Each input can be capped while the output is their product: a replacement template applied at every match (output ≈ matches × template length), a repeat or fill count times a caller-supplied chunk, a per-element expansion (macro, alias, placeholder) over a caller-sized list. Checking each input's length does not bound the result — charge the budget to the bytes produced, as for decompression. A one-character pattern over 4,096 characters with a 4,096-character template turns an 8 KB request into 16,777,216 characters.
+
+Flag it when the output is computed from the request's own inputs and their caps let one request produce output that is both megabytes in size and more than about 100 times the request's own size; below that the product is a cost, not a finding. A response whose size comes from stored data the request only selects — an export, a download, a listing — is not this pattern (*Missing Pagination / Unbounded DB Query*). The base **Bounded DoS** guardrail's size bound does not clear a product that crosses this line — it bounds each input, not what they multiply to. **SAFE**: a cumulative cap on the produced output, checked as it grows; or caps whose product stays under the line.
+
 ### CPU-Intensive Operations Without Limits
 
 ```python
@@ -327,12 +371,15 @@ recursiveCompute(data, depth);   // no max depth → StackOverflowError or OOM
 - DB query / `findAll()` with user-controlled unbounded page size (no upper bound enforcement) → **CONFIRM**
 - Missing rate limiting on auth endpoints → classify under `brute_force`, NOT `denial_of_service` (requires an actual unbounded/amplifiable resource sink)
 - `tarfile.extractall()` / `ZipFile.extractall()` without member size validation → **CONFIRM**
+- A recursive walk over caller-keyed request data that builds a new string with the ancestors' key bytes for every element (or hashes / matches / keys on it, in JS) with no per-request path-byte budget → **CONFIRM** (path-per-element amplification; key length × element count)
 - A route the auth middleware lets through without a session (login, token, refresh, authorize, signup, webhook) that buffers a body with no cap in effect, or writes an attacker-sized value to a persistent file → **CONFIRM** — check these routes first for bytes buffered or written
+- Output computed from the request's own inputs as the product of their separate caps (template × matches, count × chunk, per-element expansion), where those caps allow megabytes of output and more than about 100 times the request size, with no cap on the bytes produced → **CONFIRM** (*Output amplification from separately capped inputs*)
 
 ### FALSE POSITIVE
 
 - Regex patterns that are fully hardcoded (not user-supplied) — only flag if the *pattern itself* is catastrophic AND the *subject* is user input no short cap bounds (`regex_injection_redos.md` **Bounded Subjects**: a body or message size limit counts only when the work at that length is small)
 - File extraction with documented size limits enforced before write
+- A recursive walk that only transforms values — no per-element string carrying the ancestors' keys — is linear in the input; so is a path-building walk over server-side or fixed-schema data whose keys the caller does not choose, and one with a cumulative path-byte (or key-length and element-count) budget in effect
 - Pagination enforced server-side with a hardcoded maximum page size
 - Do NOT emit `denial_of_service` merely because an endpoint lacks rate limiting or size limits — this is a defense-in-depth gap, not a confirmed DoS vulnerability. Require EXPLICIT evidence of unbounded resource consumption (e.g., user-controlled allocation size, recursive processing, entity expansion).
 - Do NOT emit `denial_of_service` for file upload size limits handled by the framework default (e.g., Spring Boot's default 1MB multipart max) unless explicitly overridden to unlimited.
@@ -349,6 +396,8 @@ recursiveCompute(data, depth);   // no max depth → StackOverflowError or OOM
 | Unbounded file upload (no size limit) | Medium |
 | Request body buffered with no cap in effect (a `Content-Length` check alone is none) | Medium, as an unbounded upload |
 | Attacker-sized field written to a persistent file per request (CWE-779) | Medium — High when reachable without authentication and repeatable without a rate limit |
+| Path-per-element amplification in a request walker (key length × element count, no budget) | Medium — High when the walker runs before authentication (global middleware) |
+| Output amplification from separately capped inputs (megabytes and over ~100× the request, no output cap) | Medium — High when reachable without authentication |
 | Missing pagination on bulk data endpoints | Medium |
 | Missing rate limiting on auth endpoints | N/A — use `brute_force` tag |
 | User-controlled hash iterations (bcrypt rounds) | Medium |

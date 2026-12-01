@@ -2321,6 +2321,9 @@ EP_META = {"vuln", "see", "record", "records", "impact", "flow", "flows", "refer
            "downgraded", "disputed", "unknown", "unavailable", "entry", "point", "points", "worker", "sink", "sinks"}  # the report's own words
 
 
+EP_FLAT, EP_HEAD = True, True  # the two readings below; a test may turn one off to see what each one changes
+
+
 def ep_meets(cell: str, ep: str, flow: str, id_lines: str, sink: tuple | None) -> bool:
     """A table row's entry point cell names its worker record's entry point. The writer names it as the scan-plan's
     `## Entry points` list does, the record in its own words, so the cell is met by what the worker wrote about the entry
@@ -2342,6 +2345,14 @@ def ep_meets(cell: str, ep: str, flow: str, id_lines: str, sink: tuple | None) -
         return False
     if e_ and (c_ in e_ or e_ in c_):
         return True
+    # a record whose entry point is a named route or handler followed by a plain-words qualifier (`Orders /:id — upload
+    # dialog`, `lint_job (dependency install)`) is met by a cell that holds that name whole — the form the plan's
+    # list gives it; a qualifier that names something of its own (a `file:line`, an identifier) still has to be met
+    hq_ = re.match(r"^(.*?)\s+(?:—|\()\s*(.*)$", re.sub(r"[`*]", "", ep).strip()) if EP_HEAD else None
+    if hq_ and not re.search(r"\w\.\w|_|[a-z][A-Z]|:\d|\d", hq_.group(2)):
+        hd_ = ep_norm(hq_.group(1))
+        if len(re.findall(r"[a-z0-9]", hd_)) >= 3 and re.search(r"(?:^|\s)" + re.escape(hd_) + r"(?:\s|$)", c_):
+            return True
     cb_, eb_, rest_ = base(idx(cell)), base(ep), base(idx(flow + "\n" + id_lines))
     s_file, s_line = ((Path(sink[0]).name.lower(), str(sink[1])) if sink else ("", ""))
     for f_, l_ in re.findall(r"([A-Za-z0-9_.-]+\.[A-Za-z]{1,5}):(\d+)", cb_):
@@ -2358,20 +2369,129 @@ def ep_meets(cell: str, ep: str, flow: str, id_lines: str, sink: tuple | None) -
         words_ = [w for w in re.findall(r"[a-z0-9_]+", c_) if len(w) >= 3 and w not in EP_META]
         ew_ = set(re.findall(r"[a-z0-9_]+", e_))
         return bool(words_) and 2 * sum(1 for w in words_ if w in ew_) >= len(words_)
+    # the sides below are flattened to letters and digits, so a word is too: `lint_job` is read as `lintjob`,
+    # never kept whole with its underscores against a side that has none; a word too short once flattened is dropped
+    flat_w = (lambda ws: {f_ for f_ in (re.sub(r"[^a-z0-9]", "", w_) for w_ in ws) if len(f_) >= 4}) if EP_FLAT else (lambda ws: set(ws))
     flat_e = re.sub(r"[^a-z0-9]", "", eb_.lower())
-    if any(t in flat_e for t in naming):
+    if any(t in flat_e for t in flat_w(naming)):
         return True
     sink_w = ep_words(Path(sink[0]).name) if sink else set()
     flat_r = re.sub(r"[^a-z0-9]", "", rest_.lower())
-    if any(t in flat_r for t in naming - sink_w):
+    if any(t in flat_r for t in flat_w(naming - sink_w)):
         return True
     flat_c = re.sub(r"[^a-z0-9]", "", cb_.lower())
-    if any(t in flat_c for t in ep_words(eb_) - EP_META):
+    if any(t in flat_c for t in flat_w(ep_words(eb_) - EP_META)):
         return True
     import difflib
     a_ = "".join(w for w in re.findall(r"[a-z0-9]+", cb_.lower()) if w not in EP_GENERIC)
     b_ = "".join(w for w in re.findall(r"[a-z0-9]+", eb_.lower()) if w not in EP_GENERIC)
     return bool(a_ and b_) and difflib.SequenceMatcher(None, a_, b_, autojunk=False).find_longest_match(0, len(a_), 0, len(b_)).size >= 12
+
+
+def entry_same(a: str, b: str) -> bool:
+    """Two runs' names for one entry point — stricter than `ep_meets`, which reads a cell against its own record: across
+    runs a shared file name (`main.py`) or a shared plain word (`build`, `review`) says nothing. One entry point when the
+    two are equal; when one is held whole in the other at identifier boundaries, or one's name before a plain-words
+    qualifier (` — upload dialog`, ` (dependency install)`) is; else, when both name code identifiers (dotted,
+    underscored or camel-case, file names aside), when they share one; else, when both name a `METHOD /path` route, when
+    one pair is equal; else, for plain-word labels, when the shorter's content words — two or more — are all in the other."""
+    na, nb = ep_norm(a).rstrip("."), ep_norm(b).rstrip(".")
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    held = lambda s_, l_: len(re.findall(r"[a-z0-9]", s_)) >= 3 and re.search(r"(?<![\w.])" + re.escape(s_) + r"(?!\w)", l_) is not None
+    sh_, lo_ = sorted((na, nb), key=len)
+    if held(sh_, lo_):
+        return True
+    for x_, y_ in ((a, nb), (b, na)):
+        hq_ = re.match(r"^(.*?)\s+(?:—|\()\s*(.*)$", re.sub(r"[`*]", "", x_).strip())
+        if hq_ and not re.search(r"\w\.\w|_|[a-z][A-Z]|:\d|\d", hq_.group(2)) and held(ep_norm(hq_.group(1)), y_):
+            return True
+    # a file is a path (a `/` in it), a `name:line`, or a name with a source or config extension — never `Query.searchX`
+    nofile = lambda s_: re.sub(r"\S*/\S*|\S+:\d+(?:-\d+)?|\b[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|go|rb|java|kt|kts|cs|php|rs|c|cc|cpp|h|hpp|m|mm|swift|scala|dart|ex|exs|erl|lua|pl|sh|bash|ps1|yml|yaml|json|toml|ini|cfg|conf|tf|hcl|md|html|xml|sql|gradle|vue|svelte|proto|graphql|gql)\b", " ", re.sub(r"[`*]", "", s_))
+    def idents(s_):
+        out_ = set()
+        for t_ in re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", nofile(s_)):
+            if len(t_) >= 6 and ("_" in t_ or "." in t_ or re.search(r"[a-z][A-Z]", t_)):
+                out_.add(re.sub(r"^(?:query|mutation|subscription)\.", "", t_.lower()))
+        return out_
+    ia_, ib_ = idents(a), idents(b)
+    if ia_ and ib_:
+        return bool(ia_ & ib_)
+    route = lambda s_: {(m_.group(1).lower(), m_.group(2).rstrip(".,;").lower()) for m_ in re.finditer(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|WebSocket)\s+(/\S*)", s_, re.I)}
+    ra_, rb_ = route(a), route(b)
+    if ra_ and rb_:
+        return bool(ra_ & rb_)
+    words = lambda s_: {w_ for w_ in re.findall(r"[a-z]+", re.sub(r"[A-Za-z0-9_]*_[A-Za-z0-9_]*", " ", nofile(s_)).lower()) if len(w_) >= 4 and w_ not in EP_GENERIC and w_ not in EP_META}
+    wa_, wb_ = words(a), words(b)
+    sw_, lw_ = sorted((wa_, wb_), key=len)
+    return len(sw_) >= 2 and sw_ <= lw_
+
+
+def step2a_lines(target: Path) -> tuple[int, list[str]]:
+    """The ledger sink caller enumeration's entry points, classified as the appendix writes them. For each ledger row of
+    the pre-write copy the plan's `started:` row names (class and sink), every `body` or `merged` table row at that class
+    and sink is `previously reported` when its entry point cell and an entry point a record of the newest earlier report
+    at that class and sink names are one entry point by `entry_same` — a run that writes `ci.yml:12 lint_job` where
+    the earlier run wrote `lint_job` names one entry point; a shared file name or plain word does not — else
+    `newly traced`; an earlier record's entry point no row meets is `prior report only`. Text is never compared as it
+    stands: two runs name one entry point in different forms (a plan list's `file:line`, a job's bare name)."""
+    cache = target / ".llm-sast-scanner-cache"
+    plan = read(cache / "scan-plan.md")
+    st_ = corrected_str(plan, "started:") or ""
+    mem = read(cache / f"project-memory.md.pre-write-{st_}") if st_ else ""
+    if not plan or not mem:
+        return 2, ["step 2a: error — no scan plan or no pre-write copy of the memory; nothing classified"]
+    led = []
+    for l_ in mem.splitlines():
+        c_ = [x.strip() for x in l_.split(" | ")]
+        if len(c_) >= 5 and re.fullmatch(r"[a-z_]+", c_[0]) and re.search(r":\d+", c_[1]):
+            k_ = key_of(c_[0], c_[1])
+            if k_ not in [x[0] for x in led]:
+                led.append((k_, c_[0], canon(rel(c_[1]))))
+    if not led:
+        return 0, ["ledger empty"]
+    names = [n for n, _ in re.findall(r"(" + REPORT_TOKEN + r")\s+(\d+)", row(plan, "earlier-reports:") or "")]
+    prev = read(target / max(names, key=report_key)) if names else ""
+    earlier: dict[str, list[str]] = {}
+    for b_ in re.split(r"\n(?=(?:#+ )?\[(?i:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] VULN-)", prev.split("\n## Appendix", 1)[0]):
+        if not RECORD_RX.match(b_):
+            continue
+        h_ = re.search(r"—\s*([a-z_]+)", b_.splitlines()[0]); f_ = file_of(b_)
+        e_ = re.search(r"^\**Entry point:\**\s*(.+)$", b_, re.M)
+        if h_ and f_ and e_:
+            earlier.setdefault(key_of(h_.group(1), f_), []).append(e_.group(1).strip())
+    rows: dict[str, list[tuple[str, str]]] = {}
+    for l_ in read(cache / "disposition-table.md").splitlines():
+        if not l_.startswith("| ") or "---" in l_[:6]:
+            continue
+        c_ = [strip_cell(x) for x in table_cells(l_)]
+        if len(c_) >= 7 and c_[4] in ("body", "merged") and re.search(r":\d+", c_[2]):
+            rows.setdefault(key_of(c_[3], c_[2]), []).append((c_[0], c_[1]))
+    out, new_n = [], 0
+    for k_, cls_, snk_ in led:
+        sk_ = (snk_.rsplit(":", 1)[0], int(snk_.rsplit(":", 1)[1])) if re.search(r":\d+$", snk_) else None
+        ev_ = earlier.get(k_, [])
+        met_ = set()
+        lines_ = []
+        seen_ = set()
+        for rid_, ep_ in rows.get(k_, []):
+            if ep_ in seen_:
+                continue
+            seen_.add(ep_)
+            hit_ = [i for i, e in enumerate(ev_) if entry_same(ep_, e)]
+            met_.update(hit_)
+            lines_.append(f"  {'previously reported' if hit_ else 'newly traced'} — {ep_} — {rid_}")
+            new_n += 0 if hit_ else 1
+        for i, e in enumerate(ev_):
+            if i not in met_:
+                lines_.append(f"  prior report only — {e}")
+        out.append(f"step 2a: {cls_} | {snk_} — previously reported {sum(1 for x in lines_ if x.startswith('  previously'))} | "
+                   f"newly traced {sum(1 for x in lines_ if x.startswith('  newly'))} | prior report only {sum(1 for x in lines_ if x.startswith('  prior'))}")
+        out += lines_
+    out.append(f"new entry points: {new_n}")
+    return 0, out
 
 
 def copied_share(text: str, cache: Path, name: str) -> tuple[int | None, str]:
@@ -3377,6 +3497,8 @@ RESIDUAL_FROM = (2, 30, 9)  # the full-scan-loop version whose STEP 1 command re
 EXCLUDE_FROM = (2, 30, 8)  # the full-scan-loop version whose STEP 1 command reads the cache listed in .git/info/exclude
 PARTNER_FROM = (2, 30, 7)  # the full-scan-loop version whose item (4) lets a row join the block its pair partner is merged into,
 # and whose cut names each refused row's `--duplicates` pairs for part A to judge
+PARTNER_DIRECT_FROM = (2, 30, 12)  # the full-scan-loop version whose item (4) reads that partner's own merge by item (4)'s own
+# verdict on it — any route item (4) allows, never through a partner of its own — and whose cut names only such a partner's block
 POOL_RX = re.compile(r"^dispatch: pool of at most (\d+)\s*$", re.M)
 
 
@@ -3401,6 +3523,13 @@ def review_partner_gated(plan: str) -> bool:
     row's listed pairs: full-scan-loop at PARTNER_FROM or later."""
     w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
     return bool(w) and tuple(int(x) for x in w.groups()) >= PARTNER_FROM
+
+
+def review_partner_direct_gated(plan: str) -> bool:
+    """A plan whose item (4) lets a row join the block a pair partner is merged into whenever the partner's own merge stands
+    on item (4)'s direct verdict, whatever route carries it: full-scan-loop at PARTNER_DIRECT_FROM or later."""
+    w = re.search(r"llm-sast-scanner-full-scan-loop v(\d+)\.(\d+)\.(\d+)", row(plan, "wrapper:") or "")
+    return bool(w) and tuple(int(x) for x in w.groups()) >= PARTNER_DIRECT_FROM
 
 
 def review_ledger_gated(plan: str) -> bool:
@@ -3900,6 +4029,7 @@ def main() -> int:
     ap.add_argument("--partitions", nargs="?", const="", metavar="P", help="STEP 1: print the `partition count:` row — N source partitions and the lockfile partitions, from scope-manifest.txt — each lockfile partition's rows and the ranges of every source file over the cap; with `p<k>` print lockfile partition k's manifest; exit (0, 1 not a lockfile partition, 2 no scope manifest)")
     ap.add_argument("--overlaps", action="store_true", help="STEP 2: print one `overlap:` line for each sink a record's `Also at:` line names that another worker file's record holds as its own `File:` sink at one class and entry point, then `overlaps: <n>` and the grouping workers, and exit (0 none, 1 any — a list to read, not a failure — 2 no worker files or no skills directory)")
     ap.add_argument("--duplicates", action="store_true", help="STEP 3: print every pair of table rows item (48) asks the writer to judge — kind, worker records, VULN ids, worker severities, classes, sinks, whether each key is a ledger row of the pre-write copy, entry points and the answer written — and exit")
+    ap.add_argument("--step2a", action="store_true", help="STEP 3: print the ledger sink caller enumeration's entry points — per ledger sink and class, each table row's entry point `previously reported` or `newly traced` against the newest earlier report's records at that sink and class, matched by entry_same (a shared file name or plain word never decides), and each earlier entry point no row names `prior report only` — then `new entry points: <n>`, and exit")
     ap.add_argument("--needs-context", action="store_true", help="STEP 3: print every worker-file line outside a finding record that names a NEEDS CONTEXT judgement — `<lens>/p<n>:<line>`, its text, and the report's `needs context:` answer if it has one — the lines item (49) asks the writer to answer, and exit 0 (2 with no worker files)")
     ap.add_argument("--ledger-start", action="store_true", help="STEP 1: print the `ledger rows at start:` row, counted in the pre-write copy the plan's `started:` row names, and exit (0 counted; 2 no copy, a plan past STEP 1, or a copy whose ledger rows differ in number from the memory's)")
     ap.add_argument("--review-batches", action="store_true", help="STEP 3 part A: cut the rows Step 6 judges into review batches — `reviews/batches.md` and one prompt per batch under `reviews/prompts/` — print `review batches: …`, and exit")
@@ -3909,7 +4039,7 @@ def main() -> int:
     ap.add_argument("--review-gate", metavar="FILE", help="a review worker's check of its file before its last line: print `review gate: ok`, or each failure, and exit (0 ok, 1 not)")
     ap.add_argument("--review-not-run", nargs=2, metavar=("BATCH", "WHY"), help="STEP 3, the session: record a batch still owed after its third start as `review not run: <batch> — <why>` in the scan plan, and exit")
     args = ap.parse_args()
-    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
+    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "step2a", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
                        if getattr(args, n.replace("-", "_"), None) is not None and getattr(args, n.replace("-", "_"), None) is not False), None)  # `--roster 0` is a mode too
     if args.record and other_mode:
         sys.stderr.write(f"recorded: nothing — --record records a plain recheck set, and this run is {other_mode}\n")
@@ -3978,6 +4108,10 @@ def main() -> int:
             b_ = re.match(r"review-([rs]\d+)\.md$", pp_.name).group(1)
             print(f"review pending: {pp_} — {why_.get(b_, 'owed')}")
         return 0
+    if args.step2a:
+        rc_s, ls_ = step2a_lines(Path(args.target).resolve())
+        print("\n".join(ls_))
+        return rc_s
     if args.needs_context:
         # the writer's worklist for item (49): every NEEDS CONTEXT line of the worker files, with its answer so far
         tgt = Path(args.target).resolve()
@@ -5195,6 +5329,8 @@ def main() -> int:
         return sx_ in {canon(rel(s_)) for s_, h_ in block_holders(y_) if id(h_) not in at_x_}
     bad_merge, merge_fix, hop_merges = 0, [], 0
     partner_gate = review_partner_gated(plan)
+    pdirect = review_partner_direct_gated(plan)  # a partner's own merge read by item (4)'s direct verdict, any route
+    direct_ok, deferred4 = set(), []  # rows whose own merge stands without a partner; rows only a partner can carry, read last
     partner_merges = 0
     partner_wait, cut4_rows, bad4_rows = [], set(), set()  # rows joining through a partner, read last; rows the cut refuses; rows read wrong
     by_file4: dict = {}  # the body and merged rows of each sink file: a pair `--duplicates` lists sits in one file
@@ -5214,11 +5350,19 @@ def main() -> int:
                 return x_
         return None
 
+    def partner_cands(c_, t_):
+        """From PARTNER_DIRECT_FROM: the rows merged into `t_`'s block that `c_` pairs with — a partner `c_` may join through
+        when its own merge stands on item (4)'s direct verdict (`direct_ok`), whatever route carries it."""
+        return [x_ for x_ in by_file4.get(file_line(c_)[0], []) if x_ is not c_ and x_[4].lower() == "merged"
+                and x_[6].upper() == t_[6].upper() and dup_pair(c_, x_)]
+
     def pairs_named(c_):
         """The pairs `--duplicates` lists for row `c_`, as part A reads them after its merge is undone."""
         out_ = []
         for x_ in by_file4.get(file_line(c_)[0], []):
             if x_ is not c_ and dup_pair(c_, x_):
+                if pdirect and x_[4].lower() == "merged" and x_[0] not in direct_ok:
+                    continue  # a partner whose own merge stands only through a partner, or not at all: no block to join through it
                 out_.append(f"`{c_[0]} / {x_[0]}` ({x_[6] if x_[4].lower() == 'body' else 'merged into ' + x_[6]})")
         return out_
     own_by_key: dict = {}  # each body row's (entry point, sink, class), the first body row holding it — read once, not per merge
@@ -5228,6 +5372,29 @@ def main() -> int:
     # the wrong way, or keys apart with no `--duplicates` pair, hop merge or group overlap joining them: what the cut refuses
     merge_cut = []
     ledger_cut = review_ledger_gated(plan)
+
+    def ledger_partner_fix(c_, x_):
+        """The fix for a row joining through partner `x_` whose own key is a ledger row of the pre-write copy."""
+        return (f"undo `{c_[0]}` into its own body block and table row — its key `{c_[3]}|{sink_of(c_)}` "
+                f"is a ledger row of the pre-write copy, which no merge removes — and write its pair's line "
+                f"`duplicate candidate: {c_[0]} / {x_[0]} — linked`, replacing any `merged into` line for the pair")
+
+    def final4(c_, t_, kind_, note_):
+        """Item (4)'s fix for a merge no rule allows, and whether the cut refuses it (a kept row, no `--duplicates` pair)."""
+        rec_ep_ = record_entry(c_[0])
+        rec_one_ = ep_single(rec_ep_) if rec_ep_ else None
+        cut_ = bool(t_ and not kind_)
+        if rec_one_ and rec_one_ != ep_id(c_[1]):
+            # the cell, not the merge, is what differs: the row copies its worker record
+            return (f"the entry-point cell of `{c_[0]}` differs from its worker record's `Entry point:` ({rec_ep_[:80]}) — copy the record's entry point into the cell, then read the merge again", cut_)
+        own_ = own_by_key.get((ep_id(c_[1]), canon(rel(c_[2])), c_[3]))
+        named_ = pairs_named(c_) if (partner_gate and t_ and not kind_ and not own_) else []
+        return ((f"point `{c_[0]}` at `{own_}`, the body row with its own entry point, sink and class" if own_ else f"undo `{c_[0]}` into its own body block and table row") + note_
+                + (" — then judge, in the same start, the pairs `--duplicates` lists for it: " + ", ".join(named_[:6])
+                   + (f" and {len(named_) - 6} more" if len(named_) > 6 else "")
+                   + ": a pair whose two records name one absent check on one data path from one entry point is merged — "
+                   "the lower worker severity merged into the other's block, or into the block that other row is merged "
+                   "into — and any other leaves the row `body`" if named_ else ""), cut_)
     ek_txt = lambda k_: f"{k_[0]}:{k_[1]}" + (f" {k_[2]}" if len(k_) > 2 else "")  # an entry key, its name when its line holds two
     for c in merged_rows:
         b0_, m0_ = bad_merge, len(merge_cut)
@@ -5304,15 +5471,18 @@ def main() -> int:
                                       f"both records name one missing check on that path, else undo `{c[0]}` into its own body block and table row")
                                      + (f"; the merge also needs: {why_h}" if why_h else ""))
                 continue
+            if pdirect and t and kind4 is None:
+                # read after every row's own merge: a listed pair partner standing in `t`'s block on item (4)'s own verdict
+                # carries this row, else the undo below — both read once every partner's own merge is known
+                deferred4.append((c, t))
+                continue
             x_p = partner_into(c, t) if (partner_gate and t and kind4 is None) else None
             if x_p is not None:
                 # one finding over three records: `c` pairs with `x_p`, which is merged into `t`'s block along its own pair — `c`
                 # joins that block as any merge does (the kept block's `Also:` line, the lower worker severity merged, never a
                 # ledger key of the copy); the pair `c / x_p`, both rows in one block, the table answers
                 if ledger_cut and corrected_key(c[3], c[2]) in copy_keys48:
-                    merge_cut.append((c[0], c[6], f"undo `{c[0]}` into its own body block and table row — its key `{c[3]}|{sink_of(c)}` "
-                                      f"is a ledger row of the pre-write copy, which no merge removes — and write its pair's line "
-                                      f"`duplicate candidate: {c[0]} / {x_p[0]} — linked`, replacing any `merged into` line for the pair"))
+                    merge_cut.append((c[0], c[6], ledger_partner_fix(c, x_p)))
                     bad_merge += 1
                     merge_fix.append(merge_cut[-1][2])
                     continue
@@ -5333,29 +5503,38 @@ def main() -> int:
                     # the block this row points at is the row's own: the record is a body record, not a merge
                     merge_fix.append(f"`{c[0]}` points at `{c[6]}`, its own body block, which no `body` row carries — its disposition is `body`")
                     continue
-                rec_ep = record_entry(c[0])
-                rec_one = ep_single(rec_ep) if rec_ep else None
-                if rec_one and rec_one != ep_id(c[1]):
-                    # the cell, not the merge, is what differs: the row copies its worker record
-                    merge_fix.append(f"the entry-point cell of `{c[0]}` differs from its worker record's `Entry point:` ({rec_ep[:80]}) — copy the record's entry point into the cell, then read the merge again")
-                    if t and not kind4:  # a `--duplicates` pair is the writer's to judge, later; a kept row unread, the table's to fix
-                        merge_cut.append((c[0], c[6], merge_fix[-1]))
-                    continue
-                own = own_by_key.get((ep_id(c[1]), canon(rel(c[2])), c[3]))
-                named_p = pairs_named(c) if (partner_gate and t and not kind4 and not own) else []
-                merge_fix.append((f"point `{c[0]}` at `{own}`, the body row with its own entry point, sink and class" if own else f"undo `{c[0]}` into its own body block and table row") + dup_note4
-                                 + (" — then judge, in the same start, the pairs `--duplicates` lists for it: " + ", ".join(named_p[:6])
-                                    + (f" and {len(named_p) - 6} more" if len(named_p) > 6 else "")
-                                    + ": a pair whose two records name one absent check on one data path from one entry point is merged — "
-                                    "the lower worker severity merged into the other's block, or into the block that other row is merged "
-                                    "into — and any other leaves the row `body`" if named_p else ""))
-                if t and not kind4:  # a kept row the table does not hold (an unparsed row reads as missing) is item (4)'s, at the end
-                    merge_cut.append((c[0], c[6], merge_fix[-1]))
+                fx4_, cut4_ = final4(c, t, kind4, dup_note4)
+                merge_fix.append(fx4_)
+                if cut4_:  # a kept row and no `--duplicates` pair: the cut refuses it (a pair is the writer's to judge, later)
+                    merge_cut.append((c[0], c[6], fx4_))
         finally:
             if len(merge_cut) > m0_:
                 cut4_rows.add(c[0])  # a merge the cut refuses: no partner for another row at the cut
             if bad_merge > b0_:
                 bad4_rows.add(c[0])  # a merge read wrong at the end: no partner for another row until it is set right
+            if pdirect and bad_merge == b0_ and len(merge_cut) == m0_ and not (deferred4 and deferred4[-1][0] is c):
+                direct_ok.add(c[0])  # its own merge stands, read without partners: a row another may join through
+    for c, t in deferred4:  # from PARTNER_DIRECT_FROM: merges only a pair partner can carry, read with every own merge known
+        elig_ = [x_ for x_ in partner_cands(c, t) if x_[0] in direct_ok]
+        if elig_:
+            x_p = elig_[0]  # one finding over three records: `c` joins the block as any merge does
+            if ledger_cut and corrected_key(c[3], c[2]) in copy_keys48:
+                merge_cut.append((c[0], c[6], ledger_partner_fix(c, x_p)))
+                bad_merge += 1
+                merge_fix.append(merge_cut[-1][2])
+                continue
+            why_p = [w_ for w_ in (xmerge_why(c, t) or "").split("; ") if w_]
+            if why_p:
+                bad_merge += 1
+                merge_fix.append(f"`{c[0]}` is merged into `{c[6]}`, the block its pair partner `{x_p[0]}` is merged into, but " + "; ".join(why_p))
+            else:
+                partner_merges += 1
+            continue
+        bad_merge += 1  # no listed partner stands in the block on its own merge: the undo item (4) writes for any such merge
+        fx4_, cut4_ = final4(c, t, None, "")
+        merge_fix.append(fx4_)
+        if cut4_:
+            merge_cut.append((c[0], c[6], fx4_))
     for c, x_p, t, why_p in partner_wait:
         if x_p[0] in cut4_rows:
             bad_merge += 1
@@ -5523,7 +5702,7 @@ def main() -> int:
                 bad48.append(f"`{ids_}` reads `linked`, but " + "; ".join(why_l))
         else:
             one_in_ = next((x_ for x_, y_ in ((a_, b_), (b_, a_)) if x_[4].lower() == "merged" and y_[4].lower() == "body"
-                            and x_[6].upper() != y_[6].upper()), None) if review_partner_gated(plan) else None
+                            and x_[6].upper() != y_[6].upper() and (not pdirect or x_[0] in direct_ok)), None) if review_partner_gated(plan) else None
             other_ = (b_ if one_in_ is a_ else a_) if one_in_ is not None else None
             bad48.append(f"`{ids_}` reads `{ans_[:40]}` — `merged into <VULN id>`, `distinct: <what differs>` or `linked`"
                          + (f"; one finding, `{other_[0]}` joins `{one_in_[6]}`, the block `{one_in_[0]}` is merged into — its row "
@@ -8095,7 +8274,7 @@ def run() -> int:
         tb = traceback.extract_tb(exc.__traceback__)
         own = [fr for fr in tb if os.path.abspath(fr.filename) == os.path.abspath(__file__)]
         where = f"line {(own or tb)[-1].lineno}" if tb else "unknown line"
-        mode = next((a for a in sys.argv[1:] if a.split("=")[0] in ("--gate", "--contracts", "--roster", "--prompt", "--paths", "--checks", "--ledger-start", "--duplicates", "--merge-identity", "--needs-context", "--overlaps")), None)
+        mode = next((a for a in sys.argv[1:] if a.split("=")[0] in ("--gate", "--contracts", "--roster", "--prompt", "--paths", "--checks", "--ledger-start", "--duplicates", "--merge-identity", "--needs-context", "--step2a", "--overlaps")), None)
         if mode:
             # a STEP 1 or STEP 2 command checks no report: its failure is its own error line, never a report mismatch
             print(f"{mode.split('=')[0][2:]}: error — script error {type(exc).__name__}: {str(exc)[:160]} at {where}; nothing checked")
