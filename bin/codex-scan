@@ -563,11 +563,16 @@ run_writer_starts() {  # <dir> <phase> <timeout> <runid> <prompt>
   done
 }
 
+# appended to each worker and review exec prompt (their prompt files stay as the skill wrote them): the tool-pinning
+# exemption D1 and D3 already carry, so a repository rule that routes tools through a version manager cannot stop recheck.py
+PIN_NOTE="Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3."
 # internal re-invocations (so xargs -P can roll the pool without export -f)
 if [ "${1:-}" = "__exec" ]; then run_codex_exec "$2" "$3" "$4" "$5" "$6"; exit $?; fi
 if [ "${1:-}" = "__wexec" ]; then run_writer_starts "$2" "$3" "$4" "$5" "$6"; exit $?; fi
 if [ "${1:-}" = "__review" ]; then   # <dir> <promptfile> <timeout> <runid> — a Step 6 review prompt the skill's recheck.py wrote
-  __pf="$3"; run_flag_starts "$2" "review:$(basename "$__pf" .md)" "$4" "$5" "$(cat "$__pf")"; exit $?
+  __pf="$3"; run_flag_starts "$2" "review:$(basename "$__pf" .md)" "$4" "$5" "$(cat "$__pf")
+
+$PIN_NOTE"; exit $?
 fi
 if [ "${1:-}" = "__worker" ]; then   # <dir> <promptfile> <timeout> <runid> — dispatch the skill's own worker prompt verbatim
   # a start the provider's classifier refused is started again by run_flag_starts (above), the fallback model last
@@ -578,7 +583,9 @@ if [ "${1:-}" = "__worker" ]; then   # <dir> <promptfile> <timeout> <runid> — 
     __tl=""; grep -q "^$__pair: " "$__pl" 2>/dev/null && __tl=" (re-run: $([ "${CODEX_D2_PASS:-}" = retry ] && echo 'unsealed after the first pass' || echo 'the run resumed'))"
     printf '%s: exec-%s %s %s%s\n' "$__pair" "$$" "$(date +%Y-%m-%d_%H-%M-%S)" "${__pth:-paths 0/0}" "$__tl" >> "$__pl"  # one line, one append
   fi
-  run_flag_starts "$2" "lens:$(basename "$__pf" .md)" "$4" "$5" "$(cat "$__pf")"; exit $?
+  run_flag_starts "$2" "lens:$(basename "$__pf" .md)" "$4" "$5" "$(cat "$__pf")
+
+$PIN_NOTE"; exit $?
 fi
 if [ "${1:-}" = "--usage" ]; then aggregate_usage "${2:-.}"; exit 0; fi
 

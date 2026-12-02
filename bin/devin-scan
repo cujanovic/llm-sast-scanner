@@ -582,7 +582,9 @@ SEND="$PROMPT"; SKILLRUN=0
 case "$PROMPT" in  # an invocation of a skill — never a writer's or worker's send line that names the cache
   llm-sast-scanner-full-scan-loop*|llm-sast-scanner-convergence-loop*|"llm-sast-scanner "*|llm-sast-scanner) SKILLRUN=1; SEND="$PROMPT
 
-I explicitly ask you to start every subagent this skill's procedure directs — its lens workers, its writer and its review workers — as the skill says, and never to run their work in this session instead." ;;
+I explicitly ask you to start every subagent this skill's procedure directs — its lens workers, its writer and its review workers — as the skill says, and never to run their work in this session instead.
+
+For this session and every subagent you start (include this paragraph in each subagent's task): Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3." ;;
 esac
 # a start the provider refused (`Provider refusal` … `"cognition.ai/errorKind": "content_filter"`) is started again, up to
 # DEVIN_FLAG_STARTS starts (default 3) on the configured model, then up to DEVIN_FLAG_FALLBACK_STARTS more (default 2) on
