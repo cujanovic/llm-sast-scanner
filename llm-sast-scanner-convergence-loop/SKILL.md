@@ -10,7 +10,7 @@ description: >
   consolidator writes a timestamped consolidated report from their verdicts.
   With mode=single it runs the entire convergence loop in one context (strongest convergence/coverage guarantee).
 metadata:
-  version: "1.20.1"
+  version: "1.20.4"
   domain: application-security
   wraps: llm-sast-scanner
 ---
@@ -303,8 +303,8 @@ this session cuts and dispatches the reviews between the two and checks the repo
 > disposition, verdict `—`, and the `VULN-NNN` id the report's block for it will carry — the disposition `body` for
 > the record a finding block stands for, `merged` for a duplicate folded into a `body` row's block (verdict `n/a`, the
 > body record that block's id), `withdrawn` for a record whose evidence failed the Citation & Evidence Verification
-> (verdict `n/a`); and a row per BURIED-SINK AUDIT promotion, worker record `promoted/<lens>`, the promoted finding's
-> entry point and sink, disposition `promoted`, verdict `—`. Then return: run no Step 6, give no verdict, write no
+> (verdict `n/a`); and a row per BURIED-SINK AUDIT promotion, worker record exactly `promoted/<lens>`, nothing after it,
+> the promoted finding's entry point and sink, disposition `promoted`, verdict `—`. Then return: run no Step 6, give no verdict, write no
 > report and nothing under `.llm-sast-scanner-cache/reviews/`, and never run `--review-batches` or start a review.
 
 **Review dispatch (this session).** When the merge start returns, copy `<the llm-sast-scanner-full-scan-loop skill's
@@ -322,7 +322,11 @@ review: a review file is a review subagent's, sealed by its last line.
 
 > This is the write-up start of convergence-loop's Step D3. `.llm-sast-scanner-cache/disposition-table.md` and the review files
 > `.llm-sast-scanner-cache/reviews/review-*-results.md` are written: keep the table's rows as they stand, never
-> write or edit a review file, and run no Step 6 of your own. Each row a batch in `reviews/batches.md` holds takes
+> write or edit a review file, and run no Step 6 of your own save on a `promoted` row no lens record holds at its sink:
+> no batch judges it, so you do, as the base skill's Step 6 directs, when its severity is in `adv=` — its cell your
+> verdict (`STANDING`, `DOWNGRADED — <reason>` or `DISPUTED — <reason>`) and its block's `**Adversarial:**` line
+> `<that cell> — <rationale>`, never `not reviewed`, `n/a` or `—` (a row your Step 6 withdraws goes as a review's
+> `WITHDRAWN — …` takes it, below). Each row a batch in `reviews/batches.md` holds takes
 > its verdict cell from its review record's `Verdict cell:`, copied verbatim, and its finding block's
 > `**Adversarial:**` line is `<Verdict cell> — <Rationale>`, both copied verbatim; apply each verdict to the
 > finding's severity as the base skill's Step 6 and Severity Downgrade Rule direct. A row of a batch the plan records
@@ -373,7 +377,8 @@ cut`: a row the write-up changed or added that no batch holds is cut as a supple
 and start the write-up again, two such rounds at most. Then run `python3 .llm-sast-scanner-cache/recheck.py --review-check` and
 read its lines; on `recheck: mismatches` above 0, start the consolidator once more as a repair naming those lines,
 which corrects only verdict cells, `Adversarial:` lines, table rows and the report to what the reviews and records
-say, and run `--review-check` again.
+say and judges, as the write-up start does, a `promoted` row no record holds that those lines name, and run
+`--review-check` again.
 
 When D3 finishes, tell the user the report path and summarize the highest-severity findings. **In parallel
 mode you are done here — do NOT also run the single-context procedure below.**
@@ -412,11 +417,19 @@ GROUND RULES
   docs/, config, CI, Dockerfile, and source of any language (*.py, *.java, *.go, *.rb, *.php, *.cs, *.js,
   *.jsx, *.ts, *.tsx, *.json, *.yml/*.yaml, *.toml, *.sh, *.env, *.html, templates, etc.). Do NOT sample
   or skim — read each in-scope file fully, line by line.
+- LONG LINES: a file reader keeps only the first 2000 bytes (UTF-8) of a longer line. Every in-scope line over 2000
+  bytes is a row of `.llm-sast-scanner-cache/long-lines.txt` (`<path><TAB><line><TAB><bytes>`), and, in a partitioned
+  run, a `# long line:` header line of the manifest whose rows hold it: read each one whole, in pieces, with
+  `LC_ALL=C sed -n '<line>p' '<path>' | fold -b -w 1900`. The line counts as read only when every piece is, and a token
+  a piece's end cuts continues at the next piece's start. Evidence from such a line quotes only the excerpt that shows
+  the sink, labeled with its place in the line (`<path>:<line>, bytes <a>–<b>`), never the whole line.
 - EXCLUDE from scope (do NOT read, do NOT count against coverage): binary assets; dependency trees this repo
   does not author (node_modules/); build/generated output (dist/, build/, out/, *.min.js, *.bundle.js, source
-  maps); **localization message catalogs** (gettext `*.po`/`*.pot`) — translated UI strings the i18n runtime loads at render time, whose format-string and markup-injection surface is covered at the in-scope code that looks them up and renders them, not by reading the catalogs; **files no 2000-byte-per-line reader can line-cover** — any file whose longest line exceeds 2000 bytes
-  (a minified or generated bundle) and committed package-manager runtimes (`.yarn/releases`, `.yarn/plugins`,
-  `.pnp.cjs`, `.pnp.loader.mjs`), each listed in `.llm-sast-scanner-cache/scope-excluded.txt` with its measured byte length; and **the scanner's OWN outputs — the `.llm-sast-scanner-cache/` directory
+  maps); **localization message catalogs** (gettext `*.po`/`*.pot`) — translated UI strings the i18n runtime loads at render time, whose format-string and markup-injection surface is covered at the in-scope code that looks them up and renders them, not by reading the catalogs; **files no reader can line-cover** — any file whose longest line exceeds 10000 bytes
+  (a minified bundle or a data blob) and committed package-manager runtimes (`.yarn/releases`, `.yarn/plugins`,
+  `.pnp.cjs`, `.pnp.loader.mjs`), each listed in `.llm-sast-scanner-cache/scope-excluded.txt` with its measured byte length
+  — a file whose longest line is over 2000 bytes and at most 10000 stays in scope, its long lines read in pieces (LONG
+  LINES, below); and **the scanner's OWN outputs — the `.llm-sast-scanner-cache/` directory
   (architecture-threat-model.md, project-memory.md, scope-manifest.txt, `*-results.md`, final-report.md) and any
   `sast_report-*.md` / `<repo>_sast_report-*.md` reports it wrote, with their `<repo>_sast_report-<timestamp>.grouped.html` and `.grouped.md` views — those exact names, never other `.html` or `.md` files, which are source** (they are tool artifacts, not code under review). If a specific dependency
   must be reviewed, do it deliberately — not as part of the line-by-line repo sweep.
@@ -433,7 +446,7 @@ GROUND RULES
   **persist it** to `.llm-sast-scanner-cache/scope-manifest.txt` so later lenses/consolidation reuse the same list:
   ```bash
   cd "dir as argument"
-  mkdir -p .llm-sast-scanner-cache; : > .llm-sast-scanner-cache/scope-excluded.txt
+  mkdir -p .llm-sast-scanner-cache; : > .llm-sast-scanner-cache/scope-excluded.txt; : > .llm-sast-scanner-cache/long-lines.txt
   { git ls-files --cached --others --exclude-standard 2>/dev/null || find . -type f; } \
     | grep -ivE '(^|/)(node_modules|dist|build|out|\.git|\.llm-sast-scanner-cache|coverage)/' \
     | grep -ivE '\.(min\.js|bundle\.js|map|png|jpe?g|gif|webp|ico|pdf|zip|gz|jar|woff2?|ttf|mp4|so|dylib|dll|exe|wasm)$' \
@@ -446,19 +459,25 @@ GROUND RULES
             printf '%s\tnot line-auditable — committed package-manager runtime bundle (%s-byte longest line)\n' "$f" "$maxb" >> .llm-sast-scanner-cache/scope-excluded.txt ;; \
           *.po|*.pot) \
             printf '%s\tlocalization message catalog — translated UI strings the i18n runtime loads, not authored logic; their format-string and markup use is covered where code looks up and renders catalog strings, which stays in scope\n' "$f" >> .llm-sast-scanner-cache/scope-excluded.txt ;; \
-          *) if [ "$maxb" -gt 2000 ]; then \
-               printf '%s\tnot line-auditable — longest line %s bytes exceeds the 2000-byte reader (minified/generated)\n' "$f" "$maxb" >> .llm-sast-scanner-cache/scope-excluded.txt; \
-             else printf '%s\n' "$f"; fi ;; \
+          *) if [ "$maxb" -gt 10000 ]; then \
+               printf '%s\tnot line-auditable — longest line %s bytes, over the 10000 bytes a line is read in pieces up to\n' "$f" "$maxb" >> .llm-sast-scanner-cache/scope-excluded.txt; \
+             else \
+               if [ "$maxb" -gt 2000 ]; then F="$f" LC_ALL=C awk 'length > 2000 { printf "%s\t%d\t%d\n", ENVIRON["F"], NR, length }' "$f" >> .llm-sast-scanner-cache/long-lines.txt; fi; \
+               printf '%s\n' "$f"; \
+             fi ;; \
         esac; \
       done \
     | tr '\n' '\0' | xargs -0 wc -l 2>/dev/null | sort -n \
     | tee .llm-sast-scanner-cache/scope-manifest.txt
   ```
-  The per-file step drops any file no 2000-byte-per-line reader can line-cover — a committed package-manager
-  runtime (`.yarn/releases`, `.yarn/plugins`, `.pnp.cjs`, `.pnp.loader.mjs`) or any file whose longest line
-  exceeds 2000 bytes (a minified or generated bundle) — writing each as a `path<TAB>reason` row with the
-  measured byte length to `.llm-sast-scanner-cache/scope-excluded.txt` (they are listed there, never read,
-  counted against coverage, or partitioned). This is a mechanical limit of the reader, not a size judgment.
+  The per-file step drops any file no reader can line-cover — a committed package-manager runtime
+  (`.yarn/releases`, `.yarn/plugins`, `.pnp.cjs`, `.pnp.loader.mjs`) or any file whose longest line exceeds
+  10000 bytes — writing each as a `path<TAB>reason` row with the measured byte length to
+  `.llm-sast-scanner-cache/scope-excluded.txt` (they are listed there, never read, counted against coverage, or
+  partitioned). A file whose longest line is over 2000 bytes and at most 10000 stays in scope, whoever wrote it, and
+  each of its lines over 2000 bytes is written as a `path<TAB>line<TAB>bytes` row to
+  `.llm-sast-scanner-cache/long-lines.txt`, which LONG LINES below reads. Both are mechanical limits of the reader,
+  not size or authorship judgments.
   The `.llm-sast-scanner-cache` dir-exclude and the `sast_report-*.md` / `<repo>_sast_report-*.md` report and `<repo>_sast_report-<timestamp>.grouped.html` / `.grouped.md` view name-excludes (those names only — any other `.html` or `.md` is source and stays in scope) keep the scanner's OWN
   artifacts out of scope — **critical on a non-git target**, where the `find .` fallback honors no `.gitignore`,
   so without them the tool would read its own memory/results/reports back in as "source" and inflate the

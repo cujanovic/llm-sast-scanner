@@ -1,6 +1,6 @@
 ---
 name: xss
-version: "0.11"
+version: "0.12"
 description: XSS testing covering reflected, stored, DOM-based, blind (out-of-band stored), mutation XSS (mXSS — sanitizer-vs-browser parser differential, SVG/MathML namespace confusion, post-sanitization reactive re-clone via customizable-select `<selectedcontent>`/custom elements), Markdown-rendering (link/image URI scheme injection), Dart `Element.html`, Rails Simple Form label/hint/error `html_safe` marking, cookie→CSP-nonce/HTML reflection (cookie XSS / cookie tossing), and script-safe-but-style-permissive sanitizer residue (inline-`style`/CSS overlay content-spoofing / credential-phishing UI redress without an iframe) vectors with CSP bypass techniques
 ---
 
@@ -106,9 +106,9 @@ page = '<script>var d = ' + json.dumps({"identity": user_input}) + ';</script>'
 
 The same defect appears with **any serializer or transform that passes through unexpected input unchanged** into a script context — e.g. a regex "extractor" that returns its *original input* when the pattern fails to match (`preg_replace('~^(\d\.?\d).*~s', '\1', $version)` returns `$version` verbatim on no match), or a value sourced from a place developers assume is trusted (a DB-handshake/version string from a server the attacker controls). A per-request CSP **nonce** does not help when the injection lands *inside* an already-nonced legitimate `<script>`.
 
-**SAFE**: serialize with a context-aware encoder that escapes `<`, `>`, `&`, `/`, U+2028, U+2029 (e.g. replace `<` → `\u003c`, `/` → `\/`), or emit the data in a `<script type="application/json">` block and `JSON.parse(element.textContent)` instead of interpolating into executable script. Template auto-escaping for HTML text does **not** apply inside `<script>`.
+**SAFE**: serialize with a context-aware encoder that escapes `<`, `>`, `&`, `/`, U+2028, U+2029 (e.g. replace `<` → `\u003c`, `/` → `\/`) — in **every** `<script>` element, whatever its `type`. A `<script type="application/json">` or `type="application/ld+json"` data block is never executed, but the HTML parser still ends it at the first `</script>` in its content, so raw `json.dumps` / `JSON.stringify` output there breaks out exactly as it does in executable script; reading such a block with `JSON.parse(element.textContent)` instead of interpolating into executable script is safe once its content is escaped that way, or when the data is set from script (`element.textContent = …`) rather than written into the markup. A serializer that already escapes `<` and `>` closes the breakout (Go's `encoding/json` does by default; `SetEscapeHTML(false)` turns it off). Template auto-escaping for HTML text does **not** apply inside `<script>`.
 
-**Grep seeds**: `json\.dumps|JSON\.stringify|to_json|@json|json_encode` whose output is concatenated/interpolated inside `<script`…`</script>`; `preg_replace|re\.sub|replace` "extractors" feeding a `<script>` sink; `innerHTML`/template literal building a `<script>` from data.
+**Grep seeds**: `json\.dumps|JSON\.stringify|to_json|@json|json_encode` whose output is concatenated/interpolated inside `<script`…`</script>` — `type="application/json"` and `type="application/ld+json"` blocks included; `preg_replace|re\.sub|replace` "extractors" feeding a `<script>` sink; `innerHTML`/template literal building a `<script>` from data.
 
 ### Inconsistent-escaper heuristic (a sanitizer applied at N−1 of N sinks)
 

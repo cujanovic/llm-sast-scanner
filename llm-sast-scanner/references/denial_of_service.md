@@ -1,7 +1,7 @@
 ---
 name: denial_of_service
-version: "0.8"
-description: Denial of Service detection — vulnerable code patterns for ReDoS, XML bomb, Zip bomb, resource exhaustion, unbounded operations, missing rate/size limits, uncapped request bodies buffered before the handler, attacker-sized writes to persistent logs (CWE-779), path-per-element amplification in recursive request-data walkers (key length × element count), Java exposed-monitor lock DoS (public static synchronized / locking on Class or this), and panic/abort/uncaught-exception crashes reachable from untrusted input (memory-safe languages — Rust unwrap/expect/index/overflow, Go type-assertion/nil-map/index, CWE-248)
+version: "0.9"
+description: Denial of Service detection — vulnerable code patterns for ReDoS, XML bomb, Zip bomb, resource exhaustion, unbounded operations, missing rate/size limits, uncapped request bodies buffered before the handler, attacker-sized writes to persistent logs (CWE-779), path-per-element amplification in recursive request-data walkers (key length × element count), Java exposed-monitor lock DoS (public static synchronized / locking on Class or this), subprocess timeouts that signal only the direct child (a shell's or script's descendants keep running; a Go CommandContext with captured output outlives its deadline), and panic/abort/uncaught-exception crashes reachable from untrusted input (memory-safe languages — Rust unwrap/expect/index/overflow, Go type-assertion/nil-map/index, CWE-248)
 ---
 
 # Denial of Service (DoS)
@@ -533,6 +533,24 @@ The mirror image of slow-client: when **your** code makes an outbound network ca
 - **Other langs**: Go `http.Client{}` with no `Timeout` (and no per-request `context` deadline) / `net.Dial` without `DialTimeout`; Java `HttpClient`/`URLConnection` without `connectTimeout`/`readTimeout`; Node `http.request` with no `timeout` + no abort.
 
 **SAFE**: set an explicit, finite `timeout=` (connect **and** read) on every outbound call; in Go use `http.Client{Timeout:…}` or a `context.WithTimeout`; bound the connection pool so a stall fails fast rather than queueing. **Triage**: outbound call on a request-serving path with no timeout → Medium (worker-pool exhaustion); **High** when the target host/URL is attacker-influenced (pairs with `ssrf.md` — a `169.254.169.254`/internal target that *tarpits* the connection). Internal one-shot scripts → Low/Info.
+
+## Subprocess timeout that signals only the direct child (CWE-400 / CWE-404)
+
+A timeout on a call that runs an external program bounds the work only when that one process is all of the work. When the direct child is a shell (`sh -c "…"`, a command string run through a shell), a script, a wrapper or a launcher that starts other programs, the timeout signals that one process id: the programs it started keep running, now orphaned, while the call reports a timeout as if the work had stopped. Every bound built on the call returning stops limiting the work — a per-request time budget, and a slot, semaphore or worker that is released when the call returns: each timed-out request frees its slot and leaves its converter, compiler or test run behind, so repeated requests on input the attacker chooses (a document that is slow to process, a build that never ends) pile up running processes past every cap.
+
+**A finite timeout on the subprocess call is not the bound.** Before clearing such a call on its timeout (or on a concurrency cap around it), read what the direct child is: a shell string, a script or a launcher that starts other programs → the timeout does not reach them. The SAFE rule for outbound calls above covers network calls, not process trees.
+
+**Shapes:**
+- **Python**: `subprocess.run(…, timeout=)`, `check_output(…, timeout=)`, `Popen.communicate(timeout=)` followed by `p.kill()` — each signals the one pid. `start_new_session=True` (or `process_group=0`) alone does not change that: the timeout still signals the one pid, not the group.
+- **Node**: the `timeout` option of `execFile`, `exec`, `spawnSync` and `execSync` signals the one child pid, also with `detached: true`.
+- **Go**: `exec.CommandContext` cancellation kills the one process, with two separate effects: (1) the descendants keep running; (2) when output is captured (`Output()`, `CombinedOutput()`, a `bytes.Buffer` or other non-file `Stdout`) and `cmd.WaitDelay` is unset, the call does not return until every descendant holding the pipe has exited — the handler, and any slot it holds, outlives its deadline. `WaitDelay` alone bounds the return (2), not the work (1); `SysProcAttr{Setpgid: true}` with the default cancel still signals the one pid.
+- **Rust**: `Child::kill()` signals the one pid, also when the child was spawned with `process_group(0)`.
+- **Ruby**: `Timeout.timeout { system(…) }` kills nothing — the child and its descendants keep running; around `Open3.capture2`/`capture3` the block does not return until the child exits. `Process.kill(sig, pid)` on a `spawn(…, pgroup: true)` child signals the one pid.
+- **Any language**: a kill-on-timeout that names one process id while the child is a shell, script or launcher.
+
+**SAFE**: the child is started in its own process group or session AND the timeout signals the whole group (POSIX `kill(-pgid, sig)` / `killpg`): Python `Popen(…, start_new_session=True)` (or `process_group=0`) with `os.killpg(p.pid, sig)` on `TimeoutExpired`; Node `spawn(…, { detached: true })` with `process.kill(-child.pid, sig)` from the timer; Go `SysProcAttr{Setpgid: true}` with `cmd.Cancel` killing `-cmd.Process.Pid` and a `cmd.WaitDelay` (both effects bounded); Rust `process_group(0)` with a group kill of `-pid`; Ruby `spawn(…, pgroup: true)` with `Process.kill(sig, -pid)`. Also not a finding: the child is one program run directly (no shell, no script) that starts no others — its timeout's kill reaches all of the work.
+
+**Triage**: an attacker-reachable route that runs a shell, script or launcher on attacker-influenced input under a timeout (or slot) that signals only the direct child → Medium (the per-request bound and any concurrency cap stop limiting running processes: CPU, memory and process-table exhaustion); name both Go effects when both apply. Low when the attacker cannot make the descendants run long and cannot drive the route's volume. A one-shot CLI or operator job → Info at most.
 
 ## Unreleased resource leaks (CWE-404 / CWE-772)
 

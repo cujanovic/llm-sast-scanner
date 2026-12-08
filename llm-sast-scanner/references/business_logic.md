@@ -1,7 +1,7 @@
 ---
 name: business_logic
-version: "0.8"
-description: Business logic testing for workflow bypass, state manipulation, and domain invariant violations, including soft-deleted records still readable through a path that skips the deleted filter, contradictory simultaneous states from independent status flags, and irreversible side effects that survive a transaction rollback
+version: "0.9"
+description: Business logic testing for workflow bypass, state manipulation, and domain invariant violations, including soft-deleted records still readable through a path that skips the deleted filter, contradictory simultaneous states from independent status flags, irreversible side effects that survive a transaction rollback, and grants keyed by a reusable name or email that a new account inherits after the old one frees it
 ---
 
 # Business Logic Flaws
@@ -192,6 +192,15 @@ Soft delete keeps the row and hides it with a filter (`deleted_at IS NULL`, `is_
 - **SAST signal**: a model with soft delete (`SoftDeletes`, `paranoid: true`, `acts_as_paranoid`, `Discard::Model`, a `deleted_at`/`is_deleted` column filtered in a manager or scope) and a request-reachable read that takes one of the paths above with no deleted check of its own. Recon: `rg -n "withTrashed|onlyTrashed|paranoid:\s*false|\.unscoped|with_deleted|_base_manager|DB::table\(|sequelize\.query\(" --glob '*.{php,js,ts,rb,py}'`.
 - **Safe**: apply the deleted check on every request-reachable read (route binding, relations, raw SQL, token lookups); revoke share and export tokens and evict cached copies in the delete path; keep `withTrashed`/`paranoid: false` to admin or restore handlers behind their own authorization.
 - **Not this bug**: an admin or restore endpoint that reads deleted rows on purpose behind its own authorization check, or a soft delete kept for audit where no request path returns the row. Deactivated accounts whose tokens still work are covered in `authentication_jwt.md`.
+
+### Grants Keyed by a Reusable Identifier
+
+Deleting an account, renaming it or changing its email is a revocation for every record that names the old holder. When a share, grant, ACL, allow-list, invite or role row stores the grantee's username, email, handle or other natural identifier instead of the account's immutable id, and a delete, rename or change-email path frees that identifier while the rows stay, whoever later registers or renames into the freed value inherits every grant made to the old holder.
+
+- **SAST signal**: a grant table whose principal column is a name or email copied from the users table (not a foreign key to the user id), checked at read time by looking up the caller's current name; a path that frees the name (account delete, rename, email change) and does not delete or re-key those rows; a registration or rename path that accepts a value no longer in use.
+- **Safe**: key grants by the immutable user id with delete cascade, delete or re-key the grants in every path that frees an identifier, or never release a deleted identifier.
+- **Not this bug**: an identifier no path can free (no delete or rename, or a tombstone keeps the name reserved).
+- **Sweep**: for each delete-account, rename or change-email path, list the tables that store that principal's name or email (grants, shares, invites, allow-lists, role assignments) and confirm each row is deleted or re-keyed there. Recon: `rg -n "grantee|shared_with|invitee|allowed_users|member_name|_username|_email" --glob '*.{py,js,ts,go,rb,java,cs,php}'`.
 
 ### Concurrency and Idempotency
 

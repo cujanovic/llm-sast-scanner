@@ -5,7 +5,7 @@ description: >
   "llm-sast-scanner-full-scan-loop <dir> [adv=critical,high,medium] [new-scan]" where <dir> is the target
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
 metadata:
-  version: "2.30.13"
+  version: "2.30.23"
   domain: application-security
   wraps: llm-sast-scanner-convergence-loop
 ---
@@ -53,9 +53,10 @@ in a response. D1's `architecture-threat-model.md` is written anew whenever the 
 from this run's, or the previous plan holds none, whatever D1's SHA gate allows: its entry points, stack and
 allowlist were read under rules this version changed. The command then cuts the in-scope files into partitions balanced by lines and entry
 points — three, or more, as the `partition count:` row below fixes. The manifest holds only what D1 leaves in scope: generated output derived from in-scope source — ORM
-snapshots and journals, build and bundle output, generated route trees, localization message catalogs (gettext `*.po`/`*.pot`, translated UI strings reviewed at their in-scope render sites), and any file no 2000-byte-per-line reader
-can line-cover (a minified/generated bundle or committed package-manager runtime, which D1's enumeration prints to
-stderr with its measured byte length) — is excluded in `scope-excluded.txt`
+snapshots and journals, build and bundle output, generated route trees, localization message catalogs (gettext `*.po`/`*.pot`, translated UI strings reviewed at their in-scope render sites), and any file no reader
+can line-cover (a line over 10000 bytes or a committed package-manager runtime, which D1's enumeration lists
+with its measured byte length; a file whose lines over 2000 bytes are none over 10000 stays, each such line in
+`long-lines.txt` and in its manifest's header, read in pieces) — is excluded in `scope-excluded.txt`
 with its reason, never classified or partitioned, and so are the orchestrating runtime's own run logs and exported
 transcripts in the repository: they are records of a scan, not code under review, and a route string inside one is
 not an entry point. Count entry points per directory with STEP 2's entry-point
@@ -296,6 +297,7 @@ the written record of a decision that otherwise stays in one agent's context and
 |------|-----------|---------|
 | `scope-manifest.txt` | STEP 1 | every in-scope file with its line count, and the total |
 | `scope-excluded.txt` | STEP 1 | every path dropped from scope, one per line, each with its reason |
+| `long-lines.txt` | STEP 1 | every in-scope line over 2000 bytes, one `<path><TAB><line><TAB><bytes>` row each — read in pieces, and named in the header of the manifest that holds it |
 | `project-memory.md.pre-write-<started>` | STEP 1 | `project-memory.md` as it stood before the run touched it — the `ledger rows at start` count and the writer's redo source; never overwritten; on a first run, with no `project-memory.md` yet, an empty file written before the template is initialised, so it exists under that name and the count reads `0` |
 | `partition-p<n>-manifest.txt` | STEP 1 | one per partition — its file list and line total, written by `--partitions p<k>`: p1 to p<N> the command's source cut, p<N+1> on the partitions after p<N> (lock-file, test, docs, browser) |
 | `<lens>-agent-procedure.md` | STEP 1 | the compiled worker contract every STEP 2 subagent reads |
@@ -865,10 +867,12 @@ file, `duplicate-key rows` the number of those lines beyond the first for any on
 is the sink's first line, so a row written with a range (`Dockerfile:45-55`) duplicates the row `Dockerfile:45` — required to
 be 0 after the write, `ledger rows before` the pre-write copy's row count, `duplicate-key rows merged` the copy's
 duplicate-key rows (none may remain), `after` equal to `before − merged + new keys` less the copy keys that left the ledger
-this run (archived now; at an unchanged commit only a key whose every block Step 6 withdrew leaves; a title-class row STEP X corrects onto a stem row is merged, not
+this run (archived now; at an unchanged commit only a key whose every block or every record Step 6 withdrew leaves; a title-class row STEP X corrects onto a stem row is merged, not
 gone, and counts in `merged`) — `archived` itself is the archive file's all-time count — and
 `ledger present` the number of distinct body `File:` sinks whose `file:line` — by
-its first line — appears in the ledger section, each by a command that states that pattern; (7)
+its first line — appears in the ledger section, each by a command that states that pattern, and, from 2.30.17 on,
+`last-verified dated <d>/<n>` — of the `n` ledger rows of this run's body keys, the `d` whose `last-verified` is the write's
+date, the memory header's `last-updated`, required equal; (7)
 `earlier reports` — each listed file present at its recorded size; (8) the close-out equations; (9) `header versions` — the report's `Analyzer:` line and the scan-plan's `wrapper:`
 row naming each skill's version as its own frontmatter states it, never another skill's, and the report's `Base SHA:`
 line, the first before its first `## ` heading, the scan-plan's `base-sha`, the sha alone; (10) `headings` — the
@@ -903,7 +907,7 @@ plan copy's last `recheck: ledger rows after`, else the newest report on disk wr
 table whose class is not the file stem of a file in the base skill's `references/` directory, the stems listed by a
 command over that directory, counted `<ledger>/<table>` and required to be `0/0`; (18) `rekeyed to stem` — the pre-write
 copy's rows under a class that is not a stem whose sink now stands in `project-memory.md` under a stem — or, for a key
-Step 6 withdrew in every block, in the archive's `superseded` row — against the
+Step 6 withdrew in every block or every record, in the archive's `superseded` row — against the
 appendix's `rekeyed to stem <r>`, with `trail missing <x>` the number of those whose new brief lacks ` was <old class>`,
 required to be 0; (19) `checks` — the scan-plan's `checks:` line reads `pass` only if it should: the entry-point share of every partition, each entry of the `## Entry points` list counted in the partition whose manifest
 holds its file and the list's partition column required to agree, is at most 40%, and every
@@ -936,7 +940,13 @@ scan-plan's `continuity join: <n> rows carry a previous verdict` line and the id
 rows the join yields, the sum of carried, voided and bare, with `n` equal to the ids listed and `listed rows bare <x>` — listed rows whose block's
 `Adversarial:` line is a bare `STANDING` — required to be 0; a join whose ids are absent — from `continuity-join.md` or, in an earlier form, its line — is a count nobody can walk, and
 a run whose `earlier-reports:` row reads `0` has nothing to join, so its absent join line reads as `0`; (23) `sentinel` — the report's last non-empty line is `<!-- LLM-SAST-COMPLETE -->`; (24) `not re-found` — every key of
-the pre-write copy — read after STEP X's class correction — that holds neither a body record — at its `File:` sink, or, at its class, a line its record's `Also at:` line names — a carried row (or a line a carried block's `Also at:` line names) nor a `refuted` row this run still has its ledger row and its brief carries
+the pre-write copy — read after STEP X's class correction — that holds neither a body record — at its `File:` sink, or, at its class, a line its record's `Also at:` line names — a carried row (or a line a carried block's `Also at:` line names) nor a `refuted` row this run — nor, from 2.30.17 on, only
+the `withdrawn` rows the memory write's withdrawn-record rule moves, each such key's row in the archive `superseded` with a
+false-positive pattern at its class and sink, counted `withdrawn in every record <w> | archived <a>`, `a` equal to `w` —
+nor, from 2.30.18 on at a changed commit, a key whose row the memory write's `fixed` test moved, its archive row `fixed`
+with the copy row's first-seen cell and its sink's file one `git diff --name-only <the copy's commit> <base-sha>` lists,
+counted `archived fixed <f> | file changed <c>`, a `fixed` row whose file git lists unchanged, or cannot compare, read as gone —
+still has its ledger row and its brief carries
 `not re-found <this run's date>`, counted `<marked>/<such keys>` with `rows gone <g>`, required equal and `0`: the
 same-commit rule's mark is how a later reader tells a miss from a fix, and one write left missed
 sinks unmarked while the run ended clean; (25) `wave rosters` — under a `dispatch: pool of at most <P>` line, the
@@ -992,7 +1002,8 @@ the files changed after their gate — before the writer's prompt was written, a
 standing; after it, a write by the writer or a repair, which read the worker files and never write them; (30) `report name` — the report name's timestamp at or after `started:` and no later than the file
 it names, written or renamed, a later one being a time chosen rather than read; a `report:` row naming a file created
 before `started:` names an earlier run's report, which is the user's and is never renamed; (31) `worker record ids` — the
-identity check of the disposition table: every `worker record` id outside `promoted`, `carried` and `refuted` rows names a record
+identity check of the disposition table: every `worker record` id outside `promoted`, `carried` and `refuted` rows (and a promoted row
+Step 6 withdrew, which keeps its promoted id) names a record
 of the current worker files, every such record has a row under its own id — two records of one worker file under one id
 take two rows, and the line names them — and no id is on more rows than records hold it; (32) `withdrawn lines` — every
 `withdrawn` row has its appendix line `withdrawn: <worker record> — <Step 6 | citation>: <one line>`, no such line names a
@@ -1023,14 +1034,22 @@ reads it, never copied into the row; (38) `verdict scope`
 — every `body` row's verdict follows its worker record's severity, the one Step 6 saw — for a block holding group
 overlaps, the highest among its record and the records merged into it as group overlaps: a Step 6 verdict when it is in
 `adv=`, `not run` when it is outside, a verdict the continuity join carries excepted; a block rendered below its
-record's severity — a group block's, its highest line — carries the `DOWNGRADED` or `DISPUTED` verdict that lowered it; `merged`, `withdrawn` and
+record's severity — a group block's, its highest line — carries the `DOWNGRADED` or `DISPUTED` verdict that lowered it, and a `DOWNGRADED` verdict
+lowers its block one level for each trigger it names that the record's `Judge:` line does not name as `<trigger>: <named thing>` — a prose mention
+names none — never more, a privileged position or chained prerequisite taking a `Low` block to `Informational` and the non-default configuration,
+counted last, never taking it below `Low`, and a `downgrade voided:` cell on a record whose `Judge:` line names a trigger puts its block above
+the record's severity, at most one level per trigger it names; its section and the histogram move with it (base skill's Severity Downgrade Rule; a carried verdict, a
+merge that raised the block, a void, a `reference:` or `UNCERTAIN cap:` reason and a class reference's floor set the level otherwise and are not
+counted); `merged`, `withdrawn` and
 `unverifiable` rows read `n/a`; (39) `section placement` — every record stands under the heading of its own severity
 tag, and none outside the five severity sections and the Unverifiable section; (40) `block layout` — every body and
 promoted block reads the one layout below: its `Worker record:` and `Entry point:` lines its row's, its Evidence a
 fenced code block, no other line between its fields, and its `Adversarial:` line the row's cell followed by the
 rationale, three words at least — and a body block's `Also at:` line naming the sinks its record's names, `| Also at not
 the record's <n>` shown when not 0; from 2.30.11 its severity line naming the row's class cell, `| heading class not the
-row's <n>` shown when not 0; (41) `appendix table` — the appendix holds every row of `disposition-table.md` as the
+row's <n>` shown when not 0; from 2.30.20 a body block's Description its own record's, `| Description another record's
+<n>` shown when not 0 for a block whose Description is word for word another record's, at another sink and not merged
+into the block; (41) `appendix table` — the appendix holds every row of `disposition-table.md` as the
 file holds it; (42) `scope exclusions` — the appendix reproduces every row of `scope-excluded.txt`, and
 `excluded: <p> paths / <l> lines` has `p` its row count and `l` the lines of the regular files it names, counted from
 them; (43) `class clearances` — `class clearances <n>` is the number of lines across the worker files that hold
@@ -1105,8 +1124,8 @@ Review fan-out paragraph applies to, `reviews/batches.md` cut by `--review-batch
 batch's review file sealed and passing `--review-gate` or recorded `review not run:`, and every row Step 6 judges with
 its review's `Verdict cell:` in its cell and `<Verdict cell> — <Rationale>` as its block's `Adversarial:` line, word
 for word — a row its review withdrew `withdrawn`, its cell `n/a`, its appendix line naming the guard — or `not
-reviewed` where that paragraph gives it, the Executive Summary naming how many; `off their review` required 0. Two lines are readings, not items: `recorded sets <n> | lone mismatches lines <k>`, a lone line being a subagent's own run appended to the plan, and
-`recheck: repair none — …`, printed when every mismatch in the set reads a STEP 1 or STEP 2 line.
+reviewed`, or a carried verdict with its `not reviewed` line, where that paragraph gives it, the Executive Summary naming how many — a row no batch holds only once both supplementary batches are cut: before that it fails the item, and the recheck's last lines name the cut (`recheck: review uncut <n>`); `off their review` required 0. Three lines are readings, not items: `recorded sets <n> | lone mismatches lines <k>`, a lone line being a subagent's own run appended to the plan,
+`recheck: repair none — …`, printed when every mismatch in the set reads a STEP 1 or STEP 2 line, and `recheck: review uncut <n>`, printed while item (55) fails that way.
 
 Before it starts the writer, the session writes the writer's prompt to `.llm-sast-scanner-cache/writer-prompt.md`,
 runs `python3 <this skill's directory>/recheck.py --prompt .llm-sast-scanner-cache/writer-prompt.md` from the target,
@@ -1171,20 +1190,28 @@ after part A returns; a review file a writer wrote is set aside at the cut and n
 deletes or joins again part A's `disposition-table.md`, continuity join line and `continuity-join.md` — the rule that
 deletes a table found in the cache speaking of an earlier run's does not reach them — and what it writes into them is
 exactly three things: each batched row's verdict cell, as below; for every row its review withdrew that the join lists,
-the join's correction — ` → corrected <n> at <time>` appended to the join line and, in `continuity-join.md`, that line
+and every row it returns to the body — a merge undone as its Writer self-check's recheck gives it — at a sink and class
+whose earlier verdict stands, the join's correction — ` → corrected <n> at <time>` appended to the join line and, in `continuity-join.md`, that line
 with the corrected ids under it; and each cell its Writer self-check's recheck names, set as that line's `fix:` gives
 it. It writes nothing under `reviews/`: each batched
 row's verdict cell is its review record's `Verdict cell:` copied verbatim, and its block's `Adversarial:` line that
 cell, ` — ` and the record's `Rationale:` copied verbatim; a `WITHDRAWN — <guard file:line>: <reason>` cell makes the
 row `withdrawn`, its cell `n/a` and its appendix line `withdrawn: <worker record> — Step 6: <guard file:line>:
 <reason>`; a row of a batch the plan records `review not run:` reads `not reviewed` in its cell and `Adversarial: not
-reviewed (review <batch> did not complete)` in its block, a row no batch holds `not reviewed (no review batch holds
-this row)`, and the Executive Summary names how many findings were not reviewed; the writer then applies the Severity
-Downgrade Rule to the reviewed verdicts and runs the rest of STEP 3 — citation verification, the body, the report, the
+reviewed (review <batch> did not complete)` in its block, a row Step 6's batches judge that no batch holds `not reviewed
+(no review batch holds this row)` — save one a merge undone returned to the body at a sink and class whose earlier verdict stands: its cell
+that verdict, as the continuity rule starts every row there, its block's line `<that cell> — not reviewed (no review
+batch holds this row)` and its id in the join's correction, so the supplementary batch judges it from that verdict —
+and the Executive Summary names how many findings were not reviewed; the writer then applies the Severity
+Downgrade Rule to the reviewed verdicts — a `downgrade voided:` cell on a record its `Judge:` line's trigger lowered puts
+its block back above that record's severity, one level for each trigger voided, recheck item (38) — and runs the rest of STEP 3 — citation verification, the body, the report, the
 Writer self-check — as on any run. No writer or repair edits a reviewed cell or line: a check a reviewed line fails is
 answered by a new review. A `promoted` row whose sink a record of its lens and partition holds is batched like a
 `body` row, at that record's severity; a `promoted` row no record holds, and a `carried` or `refuted` row, is judged as
-before, by the writer. Recheck item (55).
+before, by the writer — a `promoted` one at a severity `adv=` covers takes the writer's own verdict as its cell
+(`STANDING`, `DOWNGRADED — <reason>` or `DISPUTED — <reason>`) and `<that cell> — <rationale>` as its block's
+`Adversarial:` line, never `not reviewed`, `n/a` or `—` — or, withdrawn, is `withdrawn` as any promoted row Step 6
+withdraws: no batch holds it, and none is owed. Recheck item (55).
 
 **Review dispatch.** The session's half of the fan-out, never in a writer's prompt. The session starts the writer for
 part A with the `send part A:` line `--prompt` prints and, when it returns, records no set and starts no repair but runs
@@ -1206,7 +1233,8 @@ in full before anything else.`, in waves of at most 15, and asks again when they
 its third start is recorded with `python3 .llm-sast-scanner-cache/recheck.py --review-not-run <batch> "<why>"`. On
 `review: complete` it starts the writer for part B with the `send part B:` line, and when the writer returns, and
 again when a repair returns, runs `python3 .llm-sast-scanner-cache/recheck.py --review-pending cut` before recording
-the set: a supplementary batch of the rows Step 6 judges that no batch holds — a row part B or the repair changed or
+the set (while such rows wait for that cut, a plain `--review-pending` prints `review: uncut <n>`, never `review:
+complete`, and the plain recheck fails item (55) and prints `recheck: review uncut <n>` before its `mismatches` line): a supplementary batch of the rows Step 6 judges that no batch holds — a row part B or the repair changed or
 added, two such batches in a run at most — is reviewed as above and the writer started once more with `send part
 B:`. A run with no row in scope cuts no batch and reads `review: complete`.
 
@@ -1244,13 +1272,14 @@ skill whose run the plan's `wrapper:` row names — the review worker's whole co
 > `Real impact: <the security property at risk, and for whom>`;
 > `Preconditions: <the position, authorization or configuration it needs, and where each value it needs comes from>`;
 > `Real-world: VIABLE | MARGINAL | IMPRACTICAL — <reason>`;
-> `Verdict cell: STANDING | STANDING — downgrade voided: <thing> is hop <n> of the Flow | STANDING — previous downgrade voided: <clause> | DOWNGRADED — <privileged position | non-default configuration | chained prerequisite>: <thing> | DISPUTED — <thing>: <property> | WITHDRAWN — <guard file:line>: <reason>`;
+> `Verdict cell: STANDING | STANDING — downgrade voided: <thing> is hop <n> of the Flow | STANDING — downgrade voided: <thing> is never a trigger (<which>) | STANDING — downgrade voided: <thing> does not hold (<file:line>) | STANDING — previous downgrade voided: <clause> | DOWNGRADED — <privileged position | non-default configuration | chained prerequisite>: <thing> | DISPUTED — <thing>: <property> | WITHDRAWN — <guard file:line>: <reason>`;
 > `Rationale: <one sentence: why this verdict, naming what you read>`.
 > A DOWNGRADED, DISPUTED or voided cell names the thing it rests on in backticks or as a `file:line`, as the record
 > cites it; a WITHDRAWN cell cites the `file:line` of the guard or fact it rests on, never the row's own sink. On a row
 > whose starting cell is a carried DOWNGRADED or DISPUTED, a bare STANDING is no verdict: keep the carried cell
 > (restated as that paragraph directs), void it with `STANDING — previous downgrade voided: <clause>`, or withdraw the
-> record. No cell or rationale holds a `|`. Before
+> record. On a row whose record's `Judge:` line ends in a `<trigger>: <thing>` reason, a bare STANDING is no verdict
+> on that downgrade. No cell or rationale holds a `|`. Before
 > the last line, run `python3 .llm-sast-scanner-cache/recheck.py --review-gate
 > .llm-sast-scanner-cache/reviews/review-<batch>-results.md` from `<target>` and correct the file until it prints
 > `review gate: ok`; then append, as the last line, `<!-- LLM-SAST-COMPLETE review=<batch> rows=<row count> -->`.
@@ -1305,7 +1334,7 @@ this run's worker files alone: a previous run's table, a previous report and its
 and a table found in the cache from an earlier run is deleted, not extended. Before Step 6 the table passes an identity
 check — the set of `worker record` ids in the table equals the set of Judge-passed record ids in the current worker
 files, in both directions, `promoted`, `carried` and `refuted` rows excepted — a promoted row's `worker record` cell
-reads `promoted/<lens>/p<n>`, a carried or refuted row's `ledger`, and those are the id forms the check ignores; a table that fails is deleted and rebuilt, never patched, and recheck item (31)
+reads exactly `promoted/<lens>/p<n>`, nothing after it, its lens and partition those of a worker file of this run — Step 6 finds the record a promoted row stands for by that cell and the row's sink, and recheck item (31) fails a promoted row under any other cell no record resolves, which is set right in that row, its block's `Worker record:` line and its appendix row alone, never by a rebuild — a carried or refuted row's `ledger`, and those are the id forms the check ignores; a table that fails is deleted and rebuilt, never patched, and recheck item (31)
 repeats the check on the table as written. Here `worker record` is
 `<lens>/p<n>/<the worker's own finding id>`, the id exactly as the record's heading states it: the record headed
 `[MEDIUM] VULN-001` in `deep-access-auth-p2-results.md` is `access-auth/p2/VULN-001`, never an id composed from the lens
@@ -1347,7 +1376,9 @@ defined below, is not a worker record's and carries its own word):
   `withdrawn`, and the appendix lists one line per such row, `withdrawn: <worker record> — <Step 6 | citation>: <one
   line>`, so the reason has a home outside the cells — a Step 6 one reads `withdrawn: <worker record> — Step 6:
   <guard file:line> <one line>`, the guard the one that stops the attack on every path and target of the attack (base
-  skill, the note after Step 6's verdict table), never a guard named in prose alone;
+  skill, the note after Step 6's verdict table), never a guard named in prose alone; a `promoted` row Step 6 withdraws is
+  `withdrawn` the same way and keeps its `promoted/<lens>/p<n>` id, one line `withdrawn: promoted/<lens>/p<n> — Step 6:
+  <guard file:line> <one line>` for each such row, counted under `withdrawn` and `worker records`, no longer `promoted`;
 - `unverifiable` — the record moved to the Unverifiable section, whose entries are numbered `UNV-<nnn>` in order;
   `body record` holds that id.
 
@@ -1445,8 +1476,9 @@ one `mention:` text naming no line key or id that answers three or more lines of
 of them is, and recheck item (49) counts it; one missing fact may decide several sinks, each its own observation.
 
 `verdict` is Step 6's result for the row, written into the table before any body block is rendered: `STANDING`,
-`STANDING — downgrade voided: <named thing> is hop <n> of the Flow`, `DOWNGRADED — <trigger>: <the named thing the
-attacker must hold>`, or
+`STANDING — downgrade voided: <named thing> is hop <n> of the Flow` (or `… is never a trigger (<which>)`, `… does not
+hold (<file:line>)`: the base skill's Downgrade validity check gives all three), `DOWNGRADED — <trigger>: <the named
+thing the attacker must hold>`, or
 `DISPUTED — <the concrete thing the doubt is about, as the record cites it>: <the property in doubt>` (what in the code
 leaves it unsettled is the block's rationale) for every `body` row whose worker record's severity — the severity
 Step 6 saw, before any downgrade; for a block holding group overlaps the highest among its record and the records
@@ -1545,13 +1577,15 @@ lowers this record no further`, counted under `voided`: the configuration still 
 Step 6 and citation verification update the `disposition` and `verdict` cells of this table — never a carried row's,
 whose cells are its block's. The body is then
 rendered from the table: one Finding Format record per `body` row, in severity order, carrying the row's VULN id.
+Each block's CWE, Description, Impact, Flow and Evidence are its own record's, the record its row's `worker record` cell
+names, written from that record alone, never from another record's text, even a record of the same class or file.
 Its severity line names the row's class cell — the class's reference stem, `[HIGH] VULN-012 — sql_injection
 [CONFIRMED]` — never a title or a display name a worker's record may carry, so one class reads one way across the report.
 Every block has one layout, so two runs' blocks diff line for line: the severity line, then
 `Worker record: <worker record id>` — or, for a carried block, its `Carried:` line in that position — then `Entry point: <the row's entry point>`, then the base skill's fields in its
 order — CWE, File, Description, Impact, Flow, Evidence as a fenced code block, Judge, Adversarial, Remediation,
 Reference — each field on its own line, its label bolded with the colon inside (`**File:**`) and ONE blank line between every field (so each renders separately, not as a run-on paragraph), and no other non-blank content line between them; and the `Adversarial:` line opens with the row's `verdict` cell —
-the verdict word, and for a downgrade its trigger and named thing, for a voided downgrade its hop — followed by ` — `
+the verdict word, and for a downgrade its trigger and named thing, for a voided downgrade its named thing and void — followed by ` — `
 and the base skill's one-sentence rationale, which is never omitted; a `not run` row's line reads
 `Adversarial: not run (severity outside adv=)`. A block whose opening differs from its row's cell, or whose line ends
 at the cell with no rationale, is an invalid block. Every field line outside a carried block (copied as its source holds
@@ -1772,12 +1806,23 @@ YYYY-MM-DD>` and the `> Hints, never authority.` notice — because the next run
 one write that dropped the header made the run after it read an unchanged commit as changed. It gives each distinct `class | file:line` key among the table's
 `body` rows one ledger row, whatever the row's verdict — `STANDING`, `DOWNGRADED`, `DISPUTED` and `not run` alike — and
 writes none for a row whose class is `unclassified`, which has no key: a first write over an empty ledger once kept rows for
-only some of its body keys, every low-severity finding Step 6 had not validated among the missing. A ledger row is never `fixed` when this run's `base-sha` equals the
-row's `last-verified` sha: at an unchanged commit nothing was fixed, and a row whose sink no worker re-confirmed is
-carried into the body under the same-commit carry of STEP 3, or withdrawn there on a worker's `ledger refuted:` line; only a row that could not be carried — no earlier report holds its block, or holds it only in blocks that are no source —
+only some of its body keys, every low-severity finding Step 6 had not validated among the missing. A row this write gives a body key, re-verified or new, takes the write's date,
+`YYYY-MM-DD`, as its `last-verified` — the date the carried label names. The commit this paragraph reads is the one the
+pre-write copy was last written at, as the Same-commit carry paragraph reads it: every `open` row's sink file reads there as
+it did when the row was last verified. A ledger row is never `fixed` when this run's `base-sha` equals that commit: at an
+unchanged commit nothing was fixed, and a row whose sink no worker re-confirmed is
+carried into the body under the same-commit carry of STEP 3, or withdrawn there on a worker's `ledger refuted:` line. A key
+whose every record this run is a `withdrawn` row Step 6 withdrew — each with its appendix line `withdrawn: <worker record> —
+Step 6: …`, and no row of another disposition holding the key, at its sink or on a record's `Also at:` line — is a refuted
+key reached through the workers' own records: when those rows' entry points name every source block of the key, the blocks
+the carry would copy, its row takes the status `superseded` and moves to the archive, and the false-positive patterns gain
+`<class> | <sink> | <the guards its appendix lines name, joined with `; `> | <base-sha>`; a key with no source block, or with
+a source block whose entry point no such row names, stays `open` and its brief gains `not re-found <date>`, as a miss does.
+Only a row that could not be carried — no earlier report holds its block, or holds it only in blocks that are no source —
 is a miss of this run: it stays `open`, its brief gains `not re-found <date>`, and its sink, when that line exists, is a
-STEP Y hand-off to the owning lens. At a different commit a row becomes `fixed` only when `git diff <last-verified sha> <base-sha> --
-<file>` is non-empty for the sink's file; an unchanged file is not re-found, not fixed. Run lines under Coverage /
+STEP Y hand-off to the owning lens. At a different commit a row becomes `fixed` only when `git diff <the copy's commit> <base-sha> --
+<file>` is non-empty for the sink's file, and moves to the archive with the status `fixed`, its first-seen cell as the
+pre-write copy holds it; an unchanged file is not re-found, not fixed. Run lines under Coverage /
 depth notes are appended, never rewritten or removed, no ledger row is deleted, and a row is rekeyed only as this
 paragraph says. A row's class is the
 reference file stem, as the base skill's Memory Protocol defines the key — taken from the record's class, never composed
@@ -1791,14 +1836,14 @@ more than one row for a key, or the rekeying produces one — earlier
 writes that broke the one-row-per-key rule — the writer merges them into one row whose brief joins the distinct briefs
 with `; `, the brief's word limit yielding to the join so no caller's brief is lost, and counts them as
 `duplicate-key rows merged <d>` — a row whose sink carries a range is a duplicate of the single-line row and merges into
-it, the single-line row keeping its cells; this merge and the row of a key Step 6 withdrew in every block moving to the archive are the only ways a row count may fall at an unchanged commit. The appendix
+it, the single-line row keeping its cells; this merge and the row of a key Step 6 withdrew in every block or every record moving to the archive are the only ways a row count may fall at an unchanged commit. The appendix
 states `ledger rows before <n> | after <m> | archived <k> | duplicate-key rows merged <d> | rekeyed to stem <r>`,
 counted from the pre-write
 copy, `project-memory.md` and its archive: `m` equals `n` minus `d` plus the new keys minus the rows this write moved
 to the archive, `k` is the archive's row count after the write, `m` equals the number
 of distinct keys after the write, the new keys are recheck item (12)'s key difference between the copy and the file,
-and at an unchanged commit the only rows this write moves are those of keys whose every block Step 6 withdrew, as the
-Same-commit carry paragraph reads it; a write that fails any of these is redone
+and at an unchanged commit the only rows this write moves are those of keys whose every block or every record Step 6
+withdrew, as the Same-commit carry paragraph and the withdrawn-record rule above read them; a write that fails any of these is redone
 from the pre-write copy STEP 1 made, `project-memory.md.pre-write-<started>`, which nothing in the run overwrites — a
 copy made later would be a copy of the write under test, not of the state before it, and an earlier run's copy is that
 run's evidence, not this one's. A writer that finds no copy under that name makes it before touching the file and the
@@ -1878,8 +1923,9 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   `promoted` rows, the totals line `worker records: <n> | body: <b> | merged: <m> | withdrawn: <w> |
   unverifiable: <u> | promoted: <p> | carried: <c>` (then `| refuted: <r>` when the table holds `refuted` rows) with `b + m + w + u = n` and `b + p + c` equal to the body record count, and the
   close-out line `close-out: table rows <t> | file records <f> | body rows <b> | promoted <p> | carried <c> | body blocks <k> | linked blocks <j> |
-  invalid cells <i>` with `k = b + p + c`, `j = b + c`, `t = f + p + c + r` — `r` the `refuted` rows, `0` in a run without
-  them — and `i = 0`, then, at an unchanged commit,
+  invalid cells <i>` with `k = b + p + c`, `j = b + c`, `t = f + p + c + r + v` — `r` the `refuted` rows and `v` the
+  promoted rows Step 6 withdrew (counted in `n`, so `n = f + v`), each `0` in a run without them — and `i = 0`, then, at
+  an unchanged commit,
   `carried without source: <s>`. Then the ledger line
   `ledger: <k> distinct class|file:line keys among body rows | <j> of them present in the ledger`, both counted after
   the memory write — `k` the distinct keys among the table's `body` rows, not the ledger's row count (one writer stated the
@@ -2087,6 +2133,26 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   The workers had not re-confirmed them, the writer read "mark now-fixed ones fixed" without a guard, archived them,
   and deleted a run line from the history; the next `new-scan` would have re-traced too few sinks and called the loss
   maturity. At the same commit a finding not re-found is a miss, and a miss stays open.
+- **A key whose every record Step 6 withdrew leaves the ledger as a refuted key does because one write kept such a row
+  `open`, its brief stamped `not re-found` though a worker had re-found it, beside a false-positive pattern at the same
+  key.** The next run at that commit would have carried the withdrawn finding back from an older report, labelled not
+  re-judged. The rule reads entry points as the refutation reads blocks: a source block whose entry point no withdrawn
+  record names was not judged this run, so its row stays.
+- **The `last-verified` cell is a date and the `fixed` test diffs from the copy's commit because the cell had no stated
+  type:** one write filled it with the sha, the next with the date, and a diff from a date has no commit to start at.
+  Every `open` row's sink file reads at the copy's commit as it did when the row was last verified, so that commit serves
+  every row.
+- **The recheck runs git for a row archived `fixed` because the `fixed` rule could not pass the self-check:** item (24)
+  read every row gone from the ledger as a lost miss, so a write that moved a fixed row as the rule says failed, with no
+  fix text to say why. It now asks git the rule's own question, and a row git cannot compare is still a miss.
+- **A promoted row Step 6 withdraws is `withdrawn` under its promoted id because no form of it passed the self-check:**
+  the review item read such a row as `withdrawn`, while the id and withdrawn-line items read worker-record ids alone, so
+  a writer that kept it `promoted` failed one item and a writer that withdrew it failed two. The id items now read the
+  promoted id, and the counts say where the row goes.
+- **A body block's Description is read against its own record because a writer rendered blocks from other records:**
+  their ids, entry points and File lines were their rows', so every item passed, while their CWE, Description, Impact,
+  Flow and Evidence told of another record's defect in another file. A Description that is word for word another
+  record's at another sink is now a borrowed one.
 - **Compiled contracts are checked for the first-line and sentinel forms because one omitted the first-line spec and
   every worker of a wave came back with the wrong header.** The sentinel sentence in the same contract was verbatim and
   reached every worker.
@@ -2601,6 +2667,25 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   keys on one sink: such records stayed apart, and a writer that merged them had no line the recheck would accept.
   Listing every pair of records on one data path would make every run judge pairs that are mostly two findings, so the
   merge is the writer's to declare, read against the records' own `Flow:` lines, and nothing more is listed.
+- **A review's cell is the verdict on the worker's own downgrade, every void form is a cell, and a void raises the
+  block, because one review rejected a worker's privileged-position downgrade in its rationale under a bare
+  `STANDING`**: the dispatch listed one void form of the base skill's three, the gate passed the bare cell, and the
+  record shipped one level low with every recheck item passing.
+- **A plain `--review-pending` prints `review: uncut` because a session ran it, not the cut, after part B**: part B had
+  undone a merge, the row it returned to the body sat in no batch, `review: complete` hid it, and the row shipped
+  `not reviewed` with both supplementary batches unspent.
+- **Item (55) fails a row no batch holds while a supplementary cut remains, because a session never asked**: part B
+  undid merges, the session went from part B to the plain recheck and a repair with no `--review-pending` of any kind,
+  so `uncut` never printed; the recheck read the returned rows as `not reviewed`, passed them, and a Critical shipped
+  unreviewed.
+- **Item (31) fails a promoted row whose cell is not exactly `promoted/<lens>/p<n>`, because a writer numbered its
+  promoted rows**: a suffix after the partition matched no record, so the rows dropped out of the rows Step 6 judges,
+  no batch held them, `--review-pending` read `review: complete`, and every item passed while they shipped `not
+  reviewed` at a severity `adv=` covers.
+- **Item (55) fails a `promoted` row no record holds that carries no verdict, because writers read it as a row no batch
+  holds**: no batch judges such a row, the writer does, yet writers gave it `not reviewed (no review batch holds this
+  row)`, `n/a` or `—`, so with no review behind it either it shipped unjudged at a severity `adv=` covers while every
+  item passed.
 - **Two list entries registered on one line stay two entry points,** because one handler serving two methods is
   listed once per method: a recheck that resolved a cited line to its first entry read the second method's finding
   as the first's duplicate. A cell is read as the entry whose routes or whole name it names, and as written when it
