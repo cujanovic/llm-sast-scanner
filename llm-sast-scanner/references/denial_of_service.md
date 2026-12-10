@@ -1,7 +1,7 @@
 ---
 name: denial_of_service
-version: "0.9"
-description: Denial of Service detection — vulnerable code patterns for ReDoS, XML bomb, Zip bomb, resource exhaustion, unbounded operations, missing rate/size limits, uncapped request bodies buffered before the handler, attacker-sized writes to persistent logs (CWE-779), path-per-element amplification in recursive request-data walkers (key length × element count), Java exposed-monitor lock DoS (public static synchronized / locking on Class or this), subprocess timeouts that signal only the direct child (a shell's or script's descendants keep running; a Go CommandContext with captured output outlives its deadline), and panic/abort/uncaught-exception crashes reachable from untrusted input (memory-safe languages — Rust unwrap/expect/index/overflow, Go type-assertion/nil-map/index, CWE-248)
+version: "0.10"
+description: Denial of Service detection — vulnerable code patterns for ReDoS, XML bomb, Zip bomb, resource exhaustion, unbounded operations, missing rate/size limits, uncapped request bodies buffered before the handler, attacker-sized writes to persistent logs (CWE-779), path-per-element amplification in recursive request-data walkers (key length × element count), per-item rescans of a request-sized list (items × items under a body-size cap), Java exposed-monitor lock DoS (public static synchronized / locking on Class or this), subprocess timeouts that signal only the direct child (a shell's or script's descendants keep running; a Go CommandContext with captured output outlives its deadline), and panic/abort/uncaught-exception crashes reachable from untrusted input (memory-safe languages — Rust unwrap/expect/index/overflow, Go type-assertion/nil-map/index, CWE-248)
 ---
 
 # Denial of Service (DoS)
@@ -342,6 +342,30 @@ Each input can be capped while the output is their product: a replacement templa
 
 Flag it when the output is computed from the request's own inputs and their caps let one request produce output that is both megabytes in size and more than about 100 times the request's own size; below that the product is a cost, not a finding. A response whose size comes from stored data the request only selects — an export, a download, a listing — is not this pattern (*Missing Pagination / Unbounded DB Query*). The base **Bounded DoS** guardrail's size bound does not clear a product that crosses this line — it bounds each input, not what they multiply to. **SAFE**: a cumulative cap on the produced output, checked as it grows; or caps whose product stays under the line.
 
+### Per-item rescan of a request-sized list
+
+A loop over the items of a request — fields, rows, records, elements — that for **each** item passes over **all** the items again does work proportional to items × items: a search, filter or comprehension over the same list inside the loop, a nested loop over it, or a membership test (`indexOf`, `includes`, `in`, `contains`) on a list that grows with the request. A body-size limit does not bound it: at a few bytes per item a 1 MiB body carries about 10⁵ items and about 10¹⁰ comparisons — tens of seconds to minutes of CPU per request, and on a single-threaded event loop (Node.js, Python asyncio) every other request waits. A count cap bounds it only when it counts the items the inner pass runs for; a cap on declared or top-level entries that the counted-again items bypass is no bound.
+
+Flag it when all three hold:
+1. both loops run over request-derived items whose number the caller sets;
+2. no cap on that number — or on items × passes — is in effect before the loop, other than the body size;
+3. the work runs on every such request — it rates higher before authentication or on a single-threaded event loop.
+
+```python
+# VULN — each row's parent is found by scanning every row: rows × rows
+def link(rows):
+    for row in rows:
+        row["parent_row"] = next((r for r in rows if r["id"] == row["parent"]), None)
+
+# SAFE — one pass builds the index; each lookup is constant time
+def link(rows):
+    by_id = {r["id"]: r for r in rows}
+    for row in rows:
+        row["parent_row"] = by_id.get(row["parent"])
+```
+
+The base **Bounded DoS** guardrail's request-body size cap does not clear this — it bounds the items, not the passes over them. **SAFE**: an index (map / dict / set) built in one pass; each item consumed once by a cursor; an item-count cap small enough that its square stays near 10⁷ or below. A nested loop over server-side or fixed data, or over a list a small cap bounds, is not this pattern.
+
 ### CPU-Intensive Operations Without Limits
 
 ```python
@@ -374,6 +398,7 @@ recursiveCompute(data, depth);   // no max depth → StackOverflowError or OOM
 - A recursive walk over caller-keyed request data that builds a new string with the ancestors' key bytes for every element (or hashes / matches / keys on it, in JS) with no per-request path-byte budget → **CONFIRM** (path-per-element amplification; key length × element count)
 - A route the auth middleware lets through without a session (login, token, refresh, authorize, signup, webhook) that buffers a body with no cap in effect, or writes an attacker-sized value to a persistent file → **CONFIRM** — check these routes first for bytes buffered or written
 - Output computed from the request's own inputs as the product of their separate caps (template × matches, count × chunk, per-element expansion), where those caps allow megabytes of output and more than about 100 times the request size, with no cap on the bytes produced → **CONFIRM** (*Output amplification from separately capped inputs*)
+- A loop over a request's items that rescans all of them for each item (a search, filter or membership test over the same request-sized list), with only the body size capping the item count → **CONFIRM** (*Per-item rescan of a request-sized list*)
 
 ### FALSE POSITIVE
 
@@ -398,6 +423,7 @@ recursiveCompute(data, depth);   // no max depth → StackOverflowError or OOM
 | Attacker-sized field written to a persistent file per request (CWE-779) | Medium — High when reachable without authentication and repeatable without a rate limit |
 | Path-per-element amplification in a request walker (key length × element count, no budget) | Medium — High when the walker runs before authentication (global middleware) |
 | Output amplification from separately capped inputs (megabytes and over ~100× the request, no output cap) | Medium — High when reachable without authentication |
+| Per-item rescan of a request-sized list (items × items; only the body size caps the items) | Medium — High when it runs before authentication or on a single-threaded event loop |
 | Missing pagination on bulk data endpoints | Medium |
 | Missing rate limiting on auth endpoints | N/A — use `brute_force` tag |
 | User-controlled hash iterations (bcrypt rounds) | Medium |

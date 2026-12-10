@@ -2630,6 +2630,111 @@ def step2a_lines(target: Path) -> tuple[int, list[str]]:
     return 0, out
 
 
+def ledger_slice(target: Path) -> tuple[int, list[str], dict, dict]:
+    """STEP 2a's ownership: every ledger sink a partition manifest lists goes to ONE lens of that partition. In a fixed order
+    (sink file, line, class) each goes to the lens, among the run's lenses whose `lens-references.json` entry loads
+    `<class>.md`, that holds the fewest of that partition's sinks so far, ties in `lens-references.json` order; a class no
+    lens of the run loads goes to the least-loaded lens of all. The same files give the same slices. Returns (rc, error
+    lines, {(lens, p<n>): [(class, sink)]}, {key: [entry points the newest earlier report's records at that class and sink
+    name]}); the ledger is the pre-write copy the plan's `started:` row names, else `project-memory.md` itself."""
+    import json
+    cache = target / ".llm-sast-scanner-cache"
+    plan = read(cache / "scan-plan.md")
+    if not plan:
+        return 2, ["ledger slice: error — no scan plan"], {}, {}
+    st_ = corrected_str(plan, "started:") or ""
+    mem = (read(cache / f"project-memory.md.pre-write-{st_}") if st_ else "") or read(cache / "project-memory.md")
+    led, seen_k = [], set()
+    for l_ in mem.split("\n## Confirmed false-positive", 1)[0].splitlines():
+        c_ = [x.strip() for x in l_.split(" | ")]
+        if len(c_) >= 5 and re.fullmatch(r"[a-z_]+", c_[0]) and re.search(r":\d+", c_[1]):
+            k_ = key_of(c_[0], c_[1])
+            if k_ not in seen_k:
+                seen_k.add(k_)
+                led.append((k_, c_[0], canon(rel(c_[1]))))
+    if not led:
+        return 0, ["ledger empty"], {}, {}
+    try:
+        refs = json.loads(read(cache / "lens-references.json") or "{}")
+    except ValueError:
+        refs = {}
+    lens_row = lambda name: [m.group(0) for x in (row(plan, name) or "").split(",") for m in [re.match(r"[a-z][a-z-]*", x.strip())] if m and m.group(0) != "none"]
+    plan_l = list(dict.fromkeys((lens_row("base lenses:") or BASE_LENSES) + lens_row("added lenses:")))
+    lenses = [x for x in refs if x in plan_l] + [x for x in plan_l if x not in refs]
+    if not lenses:
+        return 2, ["ledger slice: error — no lens list in the scan plan"], {}, {}
+    loads = {x: {Path(r).stem for r in (refs.get(x) or [])} for x in lenses}
+    # a file's partitions in partition order, each with the line range it holds there: a file over the cap is listed by
+    # `<file>:<a>-<b>` ranges, so a sink maps to the partition whose range holds its line
+    part_of: dict = {}
+    for m_ in sorted(cache.glob("partition-p*-manifest.txt"), key=lambda q: int(re.search(r"p(\d+)", q.name).group(1))):
+        p_ = re.search(r"(p\d+)", m_.name).group(1)
+        for l_ in read(m_).splitlines():
+            if l_.startswith("#") or "\t" not in l_:
+                continue
+            f_ = l_.split("\t", 1)[1].strip()
+            r_ = re.fullmatch(r"(.+):(\d+)-(\d+)", f_)
+            part_of.setdefault(r_.group(1) if r_ else f_, []).append((int(r_.group(2)), int(r_.group(3))) + (p_,) if r_ else (1, 0, p_))
+    home = lambda f_, n_: next((p_ for a_, b_, p_ in part_of.get(f_, []) if not b_ or not n_ or a_ <= n_ <= b_), None)
+    # owners are the lens x partition pairs the plan dispatches: a lens narrowed to partitions of its own (browser) and a
+    # lens absent from a lock-file, test or docs partition own nothing there
+    pairs_, _ = expected_pairs(plan, cache)
+    sl_n = lambda s_: (s_.rsplit(":", 1)[0], int(s_.rsplit(":", 1)[1]) if re.search(r":\d+$", s_) else 0)
+    held: dict = {}
+    count: Counter = Counter()
+    for k_, cls_, snk_ in sorted(led, key=lambda r_: (sl_n(r_[2]), r_[1])):
+        p_ = home(*sl_n(snk_))
+        if not p_:
+            continue
+        here_ = [x for x in lenses if pairs_ is None or f"{x}/{p_}" in pairs_] or lenses
+        own_ = [x for x in here_ if cls_ in loads[x]] or here_
+        pick = min(own_, key=lambda x: (count[(x, p_)], lenses.index(x)))
+        count[(pick, p_)] += 1
+        held.setdefault((pick, p_), []).append((cls_, snk_))
+    names = [n for n, _ in re.findall(r"(" + REPORT_TOKEN + r")\s+(\d+)", row(plan, "earlier-reports:") or "")]
+    prev = read(target / max(names, key=report_key)) if names else ""
+    earlier: dict = {}
+    for b_ in re.split(r"\n(?=(?:#+ )?\[(?i:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*)\] VULN-)", prev.split("\n## Appendix", 1)[0]):
+        if not RECORD_RX.match(b_):
+            continue
+        h_ = re.search(r"—\s*([a-z_]+)", b_.splitlines()[0]); f_ = file_of(b_)
+        e_ = re.search(r"^\**Entry point:\**\s*(.+)$", b_, re.M)
+        if h_ and f_ and e_:
+            ep_ = e_.group(1).strip()
+            lst_ = earlier.setdefault(key_of(h_.group(1), f_), [])
+            if ep_ not in lst_:
+                lst_.append(ep_)
+    return 0, [], held, earlier
+
+
+def ledger_slice_lines(target: Path, spec: list[str]) -> tuple[int, list[str]]:
+    """`--ledger-slice <lens> p<n>` (or `<lens>/p<n>`): the ledger sinks that worker owns, one `sink:` line each with the
+    entry points the newest earlier report already names there; `--ledger-slice all`: every worker's count."""
+    rc_, err_, held, earlier = ledger_slice(target)
+    if rc_ or err_:
+        return rc_, err_
+    tot_ = sum(len(v) for v in held.values())
+    if spec == ["all"]:
+        out = [f"ledger slice: {tot_} ledger sinks in partitions, {len(held)} workers own any, max "
+               f"{max((len(v) for v in held.values()), default=0)}"]
+        for (x_, p_), v_ in sorted(held.items(), key=lambda kv: (int(kv[0][1][1:]), kv[0][0])):
+            out.append(f"  {x_}/{p_}: {len(v_)}")
+        return 0, out
+    m_ = re.fullmatch(r"([a-z][a-z-]*)(?:/|\s+)(p\d+)", " ".join(spec).strip())
+    if not m_:
+        return 2, ["ledger slice: error — give `<lens> p<n>`, `<lens>/p<n>` or `all`"]
+    x_, p_ = m_.group(1), m_.group(2)
+    if not any(a_ == x_ for a_, _ in held) and not (target / ".llm-sast-scanner-cache" / f"{x_}-agent-procedure.md").exists():
+        return 2, [f"ledger slice: error — `{x_}` is no lens of this run"]
+    mine = held.get((x_, p_), [])
+    in_p = sum(len(v) for (a_, b_), v in held.items() if b_ == p_)
+    out = [f"ledger slice: {x_}/{p_} owns {len(mine)} of the {in_p} ledger sinks in {p_} — each is one lens's; trace these"]
+    for cls_, snk_ in mine:
+        ev_ = earlier.get(key_of(cls_, snk_), [])
+        out.append(f"sink: {cls_} | {snk_} — already reported: " + ("; ".join(ev_) if ev_ else "none"))
+    return 0, out
+
+
 def copied_share(text: str, cache: Path, name: str) -> tuple[int | None, str]:
     """The share, in whole percent rounded down, of a worker file's eight-word phrases of composed prose that the file of the
     same name under a `previous-run-*` directory also holds — in any order and across line breaks, so a moved section or a
@@ -3709,6 +3814,101 @@ WRITER_VERDICT_FROM = (2, 30, 23)  # the full-scan-loop version whose item (55) 
 # batch judges such a row, the writer does, and a `not reviewed`, `n/a` or `—` there is a row Step 6 never judged
 WRITER_VERDICT_FROM_CL = (1, 20, 4)  # the same for a convergence-loop parallel run, whose write-up judges such a row
 # under any cell (its check renames none)
+DUP_CELL_FROM = (2, 30, 24)  # the full-scan-loop version whose item (48) also pairs two `body` rows of one class and
+# sink whose entry-point CELLS read alike (the `Entry point:` table cell itself, backticks/stars/spacing dropped, case
+# folded) and NEITHER of which resolves to a route — one finding by the identity rule. One worker writing its entry as bare
+# words, or a `## Entry points` list with the method in the kind column, leaves a side unresolved, so `ep_same` normalises
+# the two to different strings and the pair goes unlisted though the cells are identical; the no-route guard keeps a
+# whole-server record and a one-route record (which share a collapsed cell but resolve to different route sets) apart
+ABSFILE_FROM = (2, 30, 24)  # the full-scan-loop version whose item (56) flags a finding block whose `File:` value is an
+# absolute path (a stray `** ` opening the value dropped first): a `File:` sink must be target-relative, and an absolute
+# path both misreads as a sink outside the target and leaks the scanner's own filesystem layout into the report
+STRAYBOLD_FROM = (2, 30, 25)  # the full-scan-loop version whose item (57) flags a finding block's field line whose value
+# opens with a stray bold marker (`**File:** ** app.py:12`): `** ` before a space never opens bold, so the view shows the
+# asterisks, and the items reading a field's value from its first character (the ledger's `File:` sinks) skip that block
+FOUND_LATE_FROM = (2, 30, 28)  # the full-scan-loop version whose item (21) counts the found-late files from the ledger and
+# its pre-write copy, never from the maturity line alone: a writer read "swept clean before" as files an earlier run line
+# named swept clean, found none, and wrote 0 although files held their first ledger key that run — none in Hotspots
+CAP_FROM = (2, 30, 28)  # the full-scan-loop version whose attempt cap is five dispatch lines a pair, the earlier three
+ATTEMPT_CAP, ATTEMPT_CAP_OLD = 5, 3
+
+
+def attempt_cap(plan: str) -> int:
+    """The dispatch lines a lens/partition pair may hold in a run: five from CAP_FROM on, three before."""
+    wv = wrapper_version(plan)
+    return ATTEMPT_CAP if wv and wv >= CAP_FROM else ATTEMPT_CAP_OLD
+
+
+def finding_sinks(table: str) -> set:
+    """The sinks of the disposition table's `body`, `promoted` and `merged` rows — the findings this run's report holds in
+    its body; an `unverifiable`, `withdrawn` or `refuted` row is no finding the run confirmed."""
+    out = set()
+    for l_ in table.splitlines():
+        s_ = l_.strip()
+        if "|" not in s_ or re.match(r"^\|?\s*(worker record|-{2,}|:?-+:?)\s*\|", s_, re.I):
+            continue
+        c_ = [strip_cell(x_) for x_ in table_cells(s_)]
+        if len(c_) == 7 and c_[4].lower() in ("body", "promoted", "merged"):
+            out.add(canon(rel(c_[2])))
+    return out
+
+
+def found_late_files(memory: str, copy_text: str, stems: set, sinks: set | None = None) -> list[str]:
+    """The found-late files: each file holding a ledger key this run added — at the sink of a finding the report's body
+    holds (`sinks`, from finding_sinks) — and no row of the pre-write copy's ledger: a file an earlier run read without a
+    finding. Empty on a first run (the copy holds no `run ` or `earlier runs:` line), whose every key is new."""
+    if not re.search(r"^(?:run |earlier runs:)", copy_text, re.M):
+        return []
+
+    def rows_(t: str) -> list:
+        s_ = t.split("## Confirmed findings ledger", 1)
+        return [m for m in (LEDGER_RX.match(l.strip()) for l in (s_[1].split("\n## ", 1)[0] if len(s_) > 1 else "").splitlines()) if m]
+
+    cr = rows_(copy_text)
+    keys_c = {key_of(m.group(1), m.group(2)) for m in cr}
+    nonstem_c = {canon(rel(m.group(2))) for m in cr if m.group(1) not in stems}  # as item (12) reads it: a class rekeyed to its stem is no new key
+    files_c = {re.sub(r":\d+$", "", canon(rel(m.group(2)))) for m in cr}
+    out = set()
+    for m in rows_(memory):
+        k_ = key_of(m.group(1), m.group(2))
+        s_ = k_.split("|", 1)[1]
+        if k_ in keys_c or s_ in nonstem_c or (sinks is not None and s_ not in sinks):
+            continue
+        f_ = re.sub(r":\d+$", "", s_)
+        if f_ not in files_c:
+            out.add(f_)
+    return sorted(out)
+
+
+def hotspot_cells(memory: str) -> list[str]:
+    """The first cell of every `## Hotspots` row — a file or a directory."""
+    s_ = memory.split("## Hotspots", 1)
+    sec_ = s_[1].split("\n## ", 1)[0] if len(s_) > 1 else ""
+    return [c_ for c_ in (l.split(" | ", 1)[0].strip().strip("*`").strip().rstrip("/") for l in sec_.splitlines()
+                          if l.strip() and not l.strip().startswith("<!--")) if c_]
+
+
+def in_hotspots(f_: str, cells: list[str]) -> bool:
+    return any(f_ == c_ or f_.startswith(c_ + "/") for c_ in cells)
+
+
+def run_line_found_late(memory: str) -> str | None:
+    """The `found-late=` value of the memory's last `run ` line, up to its next ` | `."""
+    runs_ = re.findall(r"^run .*$", memory, re.M)
+    m_ = re.search(r"found-late=([^|]*)", runs_[-1]) if runs_ else None
+    return m_.group(1).strip() if m_ else None
+
+
+def found_late_value_ok(v: str | None, n: int) -> bool:
+    """A run line's `found-late=` value read leniently: a leading count, `none`/`0`/empty for none, or the files listed."""
+    if v is None:
+        return False
+    m_ = re.match(r"(\d+)\b", v)
+    if m_:
+        return int(m_.group(1)) == n
+    if v.lower() in ("", "none", "empty", "-", "n/a"):
+        return n == 0
+    return len([x_ for x_ in re.split(r"[,;]\s*", v) if x_.strip()]) == n
 
 
 def writer_verdict_on(plan: str) -> bool:
@@ -4308,8 +4508,10 @@ def main() -> int:
     ap.add_argument("--partitions", nargs="?", const="", metavar="P", help="STEP 1: print the `partition count:` row — N source partitions and the lockfile partitions, from scope-manifest.txt — each lockfile partition's rows and the ranges of every source file over the cap; with `p<k>` print lockfile partition k's manifest; exit (0, 1 not a lockfile partition, 2 no scope manifest)")
     ap.add_argument("--overlaps", action="store_true", help="STEP 2: print one `overlap:` line for each sink a record's `Also at:` line names that another worker file's record holds as its own `File:` sink at one class and entry point, then `overlaps: <n>` and the grouping workers, and exit (0 none, 1 any — a list to read, not a failure — 2 no worker files or no skills directory)")
     ap.add_argument("--duplicates", action="store_true", help="STEP 3: print every pair of table rows item (48) asks the writer to judge — kind, worker records, VULN ids, worker severities, classes, sinks, whether each key is a ledger row of the pre-write copy, entry points and the answer written — and exit")
+    ap.add_argument("--ledger-slice", nargs="+", metavar="LENS P", help="STEP 2a: print the ledger sinks worker `<lens> p<n>` owns — each ledger sink of a partition is one lens's — with the entry points the newest earlier report already names at each; `all` prints every worker's count")
     ap.add_argument("--step2a", action="store_true", help="STEP 3: print the ledger sink caller enumeration's entry points — per ledger sink and class, each table row's entry point `previously reported` or `newly traced` against the newest earlier report's records at that sink and class, matched by entry_same (a shared file name or plain word never decides), and each earlier entry point no row names `prior report only` — then `new entry points: <n>`, and exit")
     ap.add_argument("--needs-context", action="store_true", help="STEP 3: print every worker-file line outside a finding record that names a NEEDS CONTEXT judgement — `<lens>/p<n>:<line>`, its text, and the report's `needs context:` answer if it has one — the lines item (49) asks the writer to answer, and exit 0 (2 with no worker files)")
+    ap.add_argument("--found-late", action="store_true", help="STEP 3: print the found-late count — the files holding a ledger key this run added, at a body, promoted or merged row's sink, and no row of the pre-write copy's ledger — and each file, marked when `## Hotspots` holds no row for it (0 printed; 2 no copy)")
     ap.add_argument("--ledger-start", action="store_true", help="STEP 1: print the `ledger rows at start:` row, counted in the pre-write copy the plan's `started:` row names, and exit (0 counted; 2 no copy, a plan past STEP 1, or a copy whose ledger rows differ in number from the memory's)")
     ap.add_argument("--review-batches", action="store_true", help="STEP 3 part A: cut the rows Step 6 judges into review batches — `reviews/batches.md` and one prompt per batch under `reviews/prompts/` — print `review batches: …`, and exit")
     ap.add_argument("--review-pending", nargs="?", const="", metavar="cut", help="STEP 3: print `review: inactive | no batches | owed <n> | uncut <n> | complete` and one `review pending: <prompt file> — <why>` line per batch still owed, and exit; `cut` also cuts the one supplementary batch of in-scope rows no batch holds")
@@ -4318,7 +4520,7 @@ def main() -> int:
     ap.add_argument("--review-gate", metavar="FILE", help="a review worker's check of its file before its last line: print `review gate: ok`, or each failure, and exit (0 ok, 1 not)")
     ap.add_argument("--review-not-run", nargs=2, metavar=("BATCH", "WHY"), help="STEP 3, the session: record a batch still owed after its third start as `review not run: <batch> — <why>` in the scan plan, and exit")
     args = ap.parse_args()
-    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "step2a", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
+    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "step2a", "ledger-slice", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
                        if getattr(args, n.replace("-", "_"), None) is not None and getattr(args, n.replace("-", "_"), None) is not False), None)  # `--roster 0` is a mode too
     if args.record and other_mode:
         sys.stderr.write(f"recorded: nothing — --record records a plain recheck set, and this run is {other_mode}\n")
@@ -4392,6 +4594,32 @@ def main() -> int:
             b_ = re.match(r"review-([rs]\d+)\.md$", pp_.name).group(1)
             print(f"review pending: {pp_} — {why_.get(b_, 'owed')}")
         return 0
+    if args.found_late:
+        # the writer's count for the maturity line, the run line and `## Hotspots`: computed, never read from a run line
+        tgt_f = Path(args.target).resolve()
+        review_set_target(tgt_f)
+        cache_f = tgt_f / ".llm-sast-scanner-cache"
+        row_f = row(read(cache_f / "scan-plan.md"), "started:")
+        st_f = re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", row_f or "")
+        st_f = st_f.group(0) if st_f else ((row_f or "").split() or [None])[0]
+        cp_f = cache_f / f"project-memory.md.pre-write-{st_f}" if st_f else None
+        if not cp_f or not cp_f.exists():
+            print("found-late: error — no `project-memory.md.pre-write-<started>` for the plan's `started:` row; nothing counted")
+            return 2
+        sk_f = find_skills(args.skills, args.shipped)
+        stems_f = {q.stem for q in (sk_f / "llm-sast-scanner" / "references").glob("*.md")} if sk_f else set()
+        mem_f = read(cache_f / "project-memory.md")
+        files_f = found_late_files(mem_f, read(cp_f), stems_f, finding_sinks(read(cache_f / "disposition-table.md")))
+        cells_f = hotspot_cells(mem_f)
+        print(f"found-late: {len(files_f)} — files holding a ledger key this run added at a body, promoted or merged row's sink, and no row of {cp_f.name}'s ledger"
+              + ("" if re.search(r"^(?:run |earlier runs:)", read(cp_f), re.M) else " (a first run: the copy holds no run line)"))
+        for f_ in files_f:
+            print(f"found-late file: {f_}" + ("" if in_hotspots(f_, cells_f) else " — no `## Hotspots` row"))
+        return 0
+    if args.ledger_slice:
+        rc_l, ll_ = ledger_slice_lines(Path(args.target).resolve(), args.ledger_slice)
+        print("\n".join(ll_))
+        return rc_l
     if args.step2a:
         rc_s, ls_ = step2a_lines(Path(args.target).resolve())
         print("\n".join(ls_))
@@ -5301,6 +5529,7 @@ def main() -> int:
     # duplicates (48): one finding reported by two workers. Nothing is merged by rule — a rule that guessed an entry point
     # once merged two routes — so the recheck lists the pairs, the writer judges each from its two records and answers it
     # on a `duplicate candidate:` line, and a merge stands only as that answer and item (4) allow
+    dup_cell_on = bool(wrapper_version(plan)) and review_mode(plan) == "full" and wrapper_version(plan) >= DUP_CELL_FROM
     ep_full = []
     for l in ep_list_sec.splitlines():
         f = l.split(" | ")
@@ -5473,6 +5702,14 @@ def main() -> int:
                 return None
             # an `unavailable` entry point cannot be told apart from any other: with one class and sink the pair is judged
             one_ = unavail(pa_) or unavail(pb_) or text_eq or bool(la_ and la_ == lb_) or bool(ea_ and ea_ == lb_) or bool(eb_ and eb_ == la_) or bool(ua_ and ua_ == ub_)
+            # two `body` rows whose entry-point CELLS read alike, with NEITHER side resolving to a route, are one finding by
+            # the identity rule even when `ep_same` normalises the cells to different strings (one worker wrote its entry as
+            # bare words, or a `## Entry points` list put the method in the kind column, leaving one side unresolved). The
+            # no-route guard is load-bearing: when both sides DO resolve to routes the `ua_ == ub_` test above already judged
+            # equal sets one finding, so reaching here with a route on either side means the sets DIFFER (a whole-server
+            # record versus a one-route record share a collapsed cell) — two entry points the identity rule keeps apart
+            if not one_ and dup_cell_on and a_[4].lower() == b_[4].lower() == "body" and not ua_ and not ub_ and not unavail(a_[1]) and not unavail(b_[1]) and cell_norm(a_[1]) == cell_norm(b_[1]):
+                one_ = True
             if not one_ and config_sink(file_line(a_)[0]):
                 # a configuration line is one statement, its entry point a deployment surface in prose: two records of one
                 # class there are judged unless the list resolves their entry points to entries with none in common (strict,
@@ -6839,7 +7076,17 @@ def main() -> int:
     NEW_KEY_BOUND = 3
     # a partition nobody read says nothing about the union of findings: a `worker not run:` pair resets the streak
     not_run_pairs = sorted(set(re.findall(r"^worker not run: ([a-z-]+/p\d+)", plan, re.M)))
-    derived = prev_streak + 1 if (found_late and found_late[0] == 0 and new_keys <= NEW_KEY_BOUND and not not_run_pairs) else 0
+    # from FOUND_LATE_FROM the found-late count is the ledger's: the files holding a key this run added and no row of the
+    # pre-write copy's ledger, the maturity line and the memory's run line stating it and `## Hotspots` holding each file
+    wv21 = wrapper_version(plan)
+    fl_gated = bool(wv21) and wv21 >= FOUND_LATE_FROM
+    fl_files = found_late_files(memory, copy_text, stems, finding_sinks(read(cache / "disposition-table.md"))) if fl_gated else []
+    fl_run = run_line_found_late(memory) if fl_gated else None
+    fl_cells = hotspot_cells(memory) if fl_gated else []
+    fl_unlisted = [f_ for f_ in fl_files if not in_hotspots(f_, fl_cells)]
+    fl_ok = (not fl_gated) or (bool(found_late) and found_late[0] == len(fl_files) and found_late_value_ok(fl_run, len(fl_files)) and not fl_unlisted)
+    fl_zero = (len(fl_files) == 0) if fl_gated else bool(found_late and found_late[0] == 0)
+    derived = prev_streak + 1 if (fl_zero and new_keys <= NEW_KEY_BOUND and not not_run_pairs) else 0
     rep_streak = ints(r"^maturity: streak (\d+)", appendix)
     # one run line per run: the memory holds exactly one more `run ` line than the pre-write copy (ten at most, the
     # oldest folded), so a writer that replaces the previous run's line instead of appending is seen
@@ -6848,8 +7095,14 @@ def main() -> int:
     run_ok = run_now == min(run_copy + 1, 10)
     header_mat = row(report, "Maturity:") or ""
     header_ok = bool(rep_streak) and header_mat.startswith(f"streak {rep_streak[0]} — ") and (("mature" in header_mat and "not mature" not in header_mat) == (derived >= 2))
-    emit("maturity streak", f"{derived} (previous run line {prev_streak}, new keys {new_keys} bound {NEW_KEY_BOUND}, found-late {found_late[0] if found_late else 'absent'}, worker not run {len(not_run_pairs)}, body blocks {this_blocks} vs previous {prev_blocks}) | header {'consistent' if header_ok else 'INCONSISTENT'} | run lines {run_now} (copy {run_copy} + 1{' — replaced, not appended' if not run_ok else ''})",
-         str(rep_streak[0]) if rep_streak else "absent", bool(rep_streak) and rep_streak[0] == derived and header_ok and run_ok)
+    fl_txt = (f" | found-late {len(fl_files)} files from the ledger vs maturity line {found_late[0] if found_late else 'absent'}, run line `found-late={(fl_run or '')[:40] if fl_run is not None else 'absent'}`"
+              + (f", not in Hotspots {len(fl_unlisted)}" if fl_unlisted else "")) if fl_gated else ""
+    fl_fix = None if fl_ok else (
+        f"found-late is the number of files that hold a ledger key this run added, at a body, promoted or merged row's sink, and no row of the pre-write copy's ledger — {len(fl_files)} here; "
+        "`python3 <this skill's directory>/recheck.py --found-late` lists them: the maturity line reads `found-late <n>`, the memory's run line "
+        "`found-late=<n>`, and `## Hotspots` holds a row for each file (a row naming its directory covers it), the streak derived from that count")
+    emit("maturity streak", f"{derived} (previous run line {prev_streak}, new keys {new_keys} bound {NEW_KEY_BOUND}, found-late {(len(fl_files) if fl_gated else (found_late[0] if found_late else 'absent'))}, worker not run {len(not_run_pairs)}, body blocks {this_blocks} vs previous {prev_blocks}) | header {'consistent' if header_ok else 'INCONSISTENT'} | run lines {run_now} (copy {run_copy} + 1{' — replaced, not appended' if not run_ok else ''})" + fl_txt,
+         str(rep_streak[0]) if rep_streak else "absent", bool(rep_streak) and rep_streak[0] == derived and header_ok and run_ok and fl_ok, fl_fix)
 
     # 21b. risk-stable streak — a separate, severity-gated convergence signal: new Critical/High keys only, apart from the
     # all-severity maturity streak above. Reporting-only (it never changes scan depth). From RISK_STABLE_FROM the report must
@@ -8182,6 +8435,49 @@ def main() -> int:
          + (": " + ", ".join(f"{i_} {c_} ({n_} lines)" for i_, c_, n_, _, _ in cit_bad[:6]) + (" …" if len(cit_bad) > 6 else "") if cit_bad else ""),
          None, not cit_bad, "; ".join(fix46) or None)
 
+    # 56. absolute File: paths — a finding block's `File:` value must be a target-relative sink; an absolute path misreads
+    # as a sink outside the target and leaks the scanner's filesystem (a user's home) into the report. A stray `** ` opening
+    # the value is dropped first (same value form item (40) and the block layout read through). Flagged for new full plans.
+    absfile_on = bool(wrapper_version(plan)) and review_mode(plan) == "full" and wrapper_version(plan) >= ABSFILE_FROM
+    abs56 = []
+    if absfile_on:
+        for b in blocks:
+            m56 = re.search(r"(?m)^\**File:\**\s*(.*)$", b)
+            if not m56:
+                continue
+            v56 = re.sub(r"[`]", "", m56.group(1)).strip()
+            if v56.startswith("**"):
+                v56 = v56.lstrip("*").strip()
+            if v56.startswith("/"):
+                abs56.append(RECORD_RX.match(b).group(2))
+        emit("absolute File: paths", f"{len(abs56)} block(s) whose File: path is absolute"
+             + (": " + ", ".join(abs56[:6]) + (" …" if len(abs56) > 6 else "") if abs56 else ""),
+             None, not abs56,
+             "write each flagged block's `File:` sink as a path relative to the target root (drop the absolute prefix up to and "
+             "including the target directory), and drop any stray `** ` opening the value" if abs56 else None)
+
+    # 57. stray bold markers — a field line of a finding block (`**<Field>:**` at the line's start, outside a fenced code
+    # block) whose value opens with `**` and then a space or the line's end: never a bold opening, so it renders as
+    # asterisks, and the items reading the value from its first character miss the block. Flagged for new full plans.
+    straybold_on = bool(wrapper_version(plan)) and review_mode(plan) == "full" and wrapper_version(plan) >= STRAYBOLD_FROM
+    sb57, sb57_n = [], 0
+    if straybold_on:
+        for b in blocks:
+            fence_, n_ = False, 0
+            for l_ in b.splitlines():
+                if re.match(r"^\s*(```|~~~)", l_):
+                    fence_ = not fence_
+                    continue
+                if not fence_ and re.match(r"^\*\*[A-Z][A-Za-z ]*:\*\*[ \t]*\*\*(?:\s|$)", l_):
+                    n_ += 1
+            if n_:
+                sb57.append(RECORD_RX.match(b).group(2)); sb57_n += n_
+        emit("stray bold markers", f"{sb57_n} field line(s) in {len(sb57)} block(s) whose value opens with a stray `**`"
+             + (": " + ", ".join(sb57[:6]) + (" …" if len(sb57) > 6 else "") if sb57 else ""),
+             None, not sb57,
+             "drop the stray `** ` that opens each flagged field's value (`**File:** ** app.py:12` becomes "
+             "`**File:** app.py:12`), on every field line of the flagged blocks" if sb57 else None)
+
     # 49. needs context — every line of a worker file outside its finding records that names a NEEDS CONTEXT judgement
     # (`--needs-context` lists them) has one `needs context: <lens>/p<n>:<line> — <answer>` line in the Unverifiable
     # section: `<path:line> — <what is missing>`, `carried by <the report's VULN or UNV id>`, or `mention: <what the line
@@ -8743,7 +9039,8 @@ def main() -> int:
          None if (res_ok and stale_ok and not tm28) or not hint28 else "a STEP 1 line: " + "; ".join(hint28))
 
     # 29. uncovered partitions — roster pairs whose worker file is absent or does not end with a complete sentinel, against the
-    # plan's `worker not run:` lines and the report's `uncovered:` lines; no pair may hold more than three dispatch lines
+    # plan's `worker not run:` lines and the report's `uncovered:` lines; no pair may hold more dispatch lines than the
+    # attempt cap: five from CAP_FROM on, three before
     SENT_RX = re.compile(r"^<!-- LLM-SAST-COMPLETE lens=([a-z-]+) partition=(p\d+) files=([\d,]+)/([\d,]+) lines=([\d,]+)/([\d,]+) passes=(\d+)[^\n]*-->\s*$")
     def num(s: str) -> int:
         return int(s.replace(",", ""))
@@ -8772,7 +9069,8 @@ def main() -> int:
     not_run = not_run_pairs  # read once, above item 21, where a not-run pair also resets the streak
     uncovered_rep = sorted(set(re.findall(r"^(?:[-*] )?uncovered: ([a-z-]+/p\d+)", report, re.M)))
     attempts = Counter(pr for pr, _, _ in dispatch)
-    over_cap = sorted(pr for pr, n in attempts.items() if n > 3)
+    cap29 = attempt_cap(plan)
+    over_cap = sorted(pr for pr, n in attempts.items() if n > cap29)
     # a recorded gate line is the file as it was gated: one worker rewrote its file after its sentinel and its gate,
     # dropping records, and every item read the new file while the plan held the old verdict's line
     _, now29_l = gate_lines(target, cache, plan, skills, "all", with_copied=False) if skills else (True, [])
@@ -8794,7 +9092,7 @@ def main() -> int:
     if not unc_ok and uncovered_rep == not_run and not stale_post:
         PLAN_ONLY.add("uncovered partitions")  # the report repeats the plan: what differs is the session's record
     emit("uncovered partitions",
-         f"{len(unfinished)}" + (f" — {', '.join(unfinished)}" if unfinished else "") + f" (sentinel short {len(sentinel_short)}, gate failed {len(gate_fails)})" + f" | attempts over cap {len(over_cap)}" + (f" ({', '.join(f'{pr} {attempts[pr]}' for pr in over_cap)})" if over_cap else ""),
+         f"{len(unfinished)}" + (f" — {', '.join(unfinished)}" if unfinished else "") + f" (sentinel short {len(sentinel_short)}, gate failed {len(gate_fails)})" + f" | attempts over cap {len(over_cap)}" + (f" ({', '.join(f'{pr} {attempts[pr]}' for pr in over_cap)} of at most {cap29})" if over_cap else ""),
          f"worker not run {len(not_run)}" + (f" — {', '.join(f'{pr} ({attempts.get(pr, 0)} attempts)' for pr in not_run)}" if not_run else "") + f" | report uncovered {len(uncovered_rep)}" + f" | recorded gate lines off the file {len(stale29)}",
          unc_ok, "; ".join(x_ for x_ in (
              ("a worker file changed after its sentinel and its gate, before the writer started, and its recorded line was not read again — a STEP 2 line the writer leaves as it stands and names in its final message, the file's last change never gated: "
@@ -8883,7 +9181,7 @@ def run() -> int:
         tb = traceback.extract_tb(exc.__traceback__)
         own = [fr for fr in tb if os.path.abspath(fr.filename) == os.path.abspath(__file__)]
         where = f"line {(own or tb)[-1].lineno}" if tb else "unknown line"
-        mode = next((a for a in sys.argv[1:] if a.split("=")[0] in ("--gate", "--contracts", "--roster", "--prompt", "--paths", "--checks", "--ledger-start", "--duplicates", "--merge-identity", "--needs-context", "--step2a", "--overlaps")), None)
+        mode = next((a for a in sys.argv[1:] if a.split("=")[0] in ("--gate", "--contracts", "--roster", "--prompt", "--paths", "--checks", "--ledger-start", "--duplicates", "--merge-identity", "--needs-context", "--step2a", "--ledger-slice", "--overlaps")), None)
         if mode:
             # a STEP 1 or STEP 2 command checks no report: its failure is its own error line, never a report mismatch
             print(f"{mode.split('=')[0][2:]}: error — script error {type(exc).__name__}: {str(exc)[:160]} at {where}; nothing checked")

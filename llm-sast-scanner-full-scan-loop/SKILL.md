@@ -5,7 +5,7 @@ description: >
   "llm-sast-scanner-full-scan-loop <dir> [adv=critical,high,medium] [new-scan]" where <dir> is the target
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
 metadata:
-  version: "2.30.23"
+  version: "2.30.28"
   domain: application-security
   wraps: llm-sast-scanner-convergence-loop
 ---
@@ -226,7 +226,7 @@ is a header of the contract document, not an instruction to the worker, and does
 around them may be the orchestrator's own; the two forms and their placeholders may not. The third checked element
 is the ledger sink caller enumeration itself, copied from the WORKER DISPATCH template below from the words `for every
 ledger sink whose file is in your partition` through the sentence that writes the `new entry points: <count>` line, with
-that placeholder intact — a summary of it in the orchestrator's words is not the procedure, and a contract that
+that placeholder and `p<n>` intact and `<skills root>` and `<lens>` filled — a summary of it in the orchestrator's words is not the procedure, and a contract that
 reduced it to one clause sent workers who re-verified far fewer ledger sinks than the run
 before, so a report at an unchanged commit lost many of its predecessor's sinks. The fourth checked element is the
 self-gate, copied from the WORKER DISPATCH template from the words `Before the final line, check your own file`
@@ -429,16 +429,17 @@ names that file (the path test below):
 > holds no row — the scan-plan's `ledger rows at start: 0`, as on a first run — write the line `ledger empty` on its own:
 > the gate re-runs a worker whose file on an empty ledger lacks it. Your own records are not that ledger: on an empty
 > ledger no caller enumeration is owed, and none is written in its place. When `project-memory.md`'s confirmed-findings ledger is non-empty, also run the
-> ledger sink caller enumeration: for every ledger sink whose file is in your partition, trace backward to every entry point
+> ledger sink caller enumeration: for every ledger sink whose file is in your partition that
+> `python3 <skills root>/llm-sast-scanner-full-scan-loop/recheck.py --ledger-slice <lens> p<n>`, run from the target, prints
+> for you — each sink of a partition is one lens's, so that list is all you owe — trace backward to every entry point
 > repository-wide, state per sink which entry points were already reported and which are new, run each new one
 > through Source→Sink and the Judge as its own candidate — and where your trace shows a sink's recorded finding does
 > not hold, because a named guard, type fact or deployment fact defeats it, write for that sink one line
 > `ledger refuted: <class> | <sink file:line> — <that guard, function or file:line>`
 > with the ledger row's own class and sink, never a finding or a clearance in its place — and write the line
-> `new entry points: <count>` (`0` is a valid count; already reported are the entry points the `Entry point:` lines of the
-> records at that sink and class name in the newest report the scan-plan's `earlier-reports:` row names — that report
-> itself, never one of its grouped views, and only those records' `Entry point:` lines read — every other one is new,
-> and every one is new where that report holds no such record); write `ledger empty` when there was no
+> `new entry points: <count>` (`0` is a valid count; already reported are the entry points that command prints after a
+> sink's `already reported:`, read from the records at that sink and class in the newest report the scan-plan's
+> `earlier-reports:` row names — every other one is new, and every one is new where it prints `none`); write `ledger empty` when there was no
 > ledger. Before the final line, check your own file as the gate
 > will: its first line is the `procedure:` line above; it holds `ledger empty` on an empty ledger and `new entry points:
 > <count>` on a populated one; each `ledger refuted:` line reads
@@ -535,7 +536,7 @@ it is your whole task.` — copied as printed and nothing added, never the promp
 a second copy the path test never read, and one run's misspelled cache directories were all typed there, in the call, and in no
 file — a few of the many mentions of the cache directory in that run's start calls were misspelled and none of the mentions
 in its commands was, so the one line keeps a single mention and its fallback finds the file without spelling it. A worker that replies `prompt file not found` read nothing and wrote nothing; it is re-run, within
-the three-attempt cap below, as `(re-run: prompt file not found)`, its file tested again and its send line copied
+the five-attempt cap below, as `(re-run: prompt file not found)`, its file tested again and its send line copied
 again from that output. A prompt naming a path
 that does not exist is never sent, and a re-run prompt is written and tested again rather than inherited, because a repair prompt copies its parent's
 paths along with its parent's mistake. The dispatch line's `paths <k>/<k>` field is copied from the command: a
@@ -556,13 +557,14 @@ this session's reading of any instruction — the run stops after STEP 1: `scan-
 `workers dispatched: 0 — <that result, quoted verbatim>`, a line written without those attempts is a STEP 2 error, no
 worker file and no report is written, and the user is told. A refusal or error for one worker once any worker of this
 run has started is a per-worker failure, never a stop: the worker is re-run with the result as its `(re-run: ...)`
-reason, up to twice; a worker refused or failed on all three attempts is recorded as
+reason, up to four times; a worker refused or failed on all five attempts is recorded as
 `worker not run: <lens>/p<n> — <result, verbatim>`, its dispatch line stays, the run continues with the other workers,
 and the report's Worker dispatch appendix and Executive Summary name that lens and partition as uncovered — a
-documented gap is a result, an abandoned run is not. The cap is three attempts for every reason together — a runtime
-refusal or error, a crashed or stray file, a failed gate, an unfinished file, an `Also at:` overlap: a lens/partition pair has at most three
-dispatch lines in a run, the first dispatch and two re-runs, and a pair whose third attempt also ends without a passing
-gate is recorded as `worker not run: <lens>/p<n> — unfinished after 3 attempts: <the last gate line's failing field, or
+documented gap is a result, an abandoned run is not. The cap is five attempts for every reason together — a runtime
+refusal or error, a crashed or stray file, a failed gate, an unfinished file, an `Also at:` overlap: a lens/partition pair has at most five
+dispatch lines in a run, the first dispatch and four re-runs, counted from the dispatch lines `scan-plan.md` holds, so a
+run resumed after an interruption counts the attempts its plan already records and starts none past the cap, and a pair whose fifth attempt also ends without a passing
+gate is recorded as `worker not run: <lens>/p<n> — unfinished after 5 attempts: <the last gate line's failing field, or
 the last (re-run: …) reason, verbatim>`. Its worker file stays exactly as its last worker wrote it — partial, without a
 sentinel, never completed or edited by anyone else — its gate line is written with the file's actual values (`sentinel
 absent` when it has none), its records enter the table like any other worker's — except a record that fails the gate's record checks, a heading
@@ -571,7 +573,7 @@ dispositioned `unverifiable` with the failing check as its reason — its class 
 record names no reference file, never a class composed from its title — and its block placed in the Unverifiable
 section, never body, as a `File:` without a line number already is: a class composed from a title is a key no later run matches, and a
 severity-less record cannot fill the table — and the report's Worker dispatch
-appendix carries one line `uncovered: <lens>/p<n> — <f>/<mf> files, <l>/<ml> lines read after 3 attempts` per such
+appendix carries one line `uncovered: <lens>/p<n> — <f>/<mf> files, <l>/<ml> lines read after 5 attempts` per such
 pair, the Executive Summary naming each as uncovered. Workers that each stopped early in their partition were once
 re-run in rounds under a rule with no cap, and the run never reached its second wave. Recheck
 item (29) reads the `worker not run:` lines against the worker files and the dispatch-line counts. `workers dispatched: <n>` counts the workers that were started
@@ -596,7 +598,7 @@ gate like a missing phrase — the worker skipped the caller enumeration its par
 `new entry points: <count>` passes; when it is `0`, `ledger empty` is the phrase that passes, and a file holding it
 passes whatever else it says — a `new entry points: 0` beside it records nothing wrong. A file whose sentinel
 lacks the `files=`, `lines=` or `passes=` field, or whose `mf` and `ml` differ from its partition manifest's counts, or
-whose `f` is below `mf`, `l` below `ml` or `p` is 0, is an unfinished worker — re-run it, within the three-attempt cap above. The gate's result is written into `scan-plan.md`, one line per worker file, each line the output of
+whose `f` is below `mf`, `l` below `ml` or `p` is 0, is an unfinished worker — re-run it, within the five-attempt cap above. The gate's result is written into `scan-plan.md`, one line per worker file, each line the output of
 `python3 <this skill's directory>/recheck.py --gate` run from the target — or `--gate <lens>/p<n>` for one re-run pair —
 copied verbatim and never composed by this session, which once gated a byte-identical header `pinned fail` and passed a
 file that held neither ledger phrase. A run that prints `gate: error` gated nothing: it is run again with
@@ -789,7 +791,13 @@ schema group's line, the report could not render both, and that run re-ran the w
 set, which this reading moves before the writer.
 
 **STEP 2a — LEDGER SINK CALLER ENUMERATION.** If `project-memory.md`'s confirmed-findings ledger is
-non-empty, a subagent OWNS a ledger sink when that sink's file is in the subagent's partition. Each subagent
+non-empty, a subagent OWNS a ledger sink when `python3 <skills root>/llm-sast-scanner-full-scan-loop/recheck.py
+--ledger-slice <lens> p<n>` prints it for that subagent. Each ledger sink whose file is in a partition goes to ONE lens
+of that partition: among the lenses whose references load its class, the one holding the fewest of that partition's
+sinks so far, so a partition's sinks are traced once, not once per lens, and each line also names the entry points the
+newest earlier report already holds there. A worker given every sink of its partition read the whole partition's ledger
+as its own; on a large ledger the workers holding the most such sinks omitted the enumeration and ended unsealed.
+Each subagent
 traces every sink it owns BACKWARD to all of that sink's entry points, repository-wide — reaching outside its
 own partition and following intermediate helpers, services, and resolvers through however many hops it takes
 to arrive at an entry point. Your READ SCOPE IS UNRESTRICTED; the partition bounds what you must COVER, not
@@ -929,8 +937,9 @@ except lines carrying
 ` → corrected` and the `report:` and `continuity join:` rows STEP 3 writes, wherever they land; a line edited or removed
 after dispatch is a STEP 1 row rewritten to fit the result; (21) `maturity
 streak` — the streak derived as the maturity rule states: the memory's previous run line's streak plus one when
-`found-late` is 0, `new keys` is at most 3 and no `worker not run:` line stands in the plan, else 0, against
-the appendix's `streak <n>`, with the header's `Maturity:` line required to repeat it, and the memory holding exactly one
+`found-late` is 0, `new keys` is at most 3 and no `worker not run:` line stands in the plan, else 0 — from 2.30.28 the
+found-late count recomputed as `--found-late` prints it, against the maturity line's `found-late <f>`, the run line's
+`found-late=` and `## Hotspots` — against the appendix's `streak <n>`, with the header's `Maturity:` line required to repeat it, and the memory holding exactly one
 `run ` line more than the pre-write copy (ten at most, the oldest folded) — a run line replaced instead of appended is a
 history rewritten; (21b) `risk-stable streak` — derived like item (21) but severity-gated and separate: the previous run
 line's `risk-stable-streak` plus one when `new crit/high` (the new keys whose body record is Critical/High at its final
@@ -995,7 +1004,7 @@ files in `previous-run-<started>/`, none older than `started:` left in the cache
 with a complete sentinel (files and lines at or above the sentinel's own denominators, passes above zero), or whose last
 `gate:` line shows a fail — a complete sentinel is not a passed gate — against the
 plan's `worker not run:` lines and the report's `uncovered:` lines, the three sets equal, and no pair holding more than
-three dispatch lines, and every pair's last `gate:` line, a pair recorded `worker not run:` aside, reading what the gate
+five dispatch lines (three for a plan before 2.30.28), and every pair's last `gate:` line, a pair recorded `worker not run:` aside, reading what the gate
 reads in its file now — its digest and the counts its text decides, never the header, pinning, resolving paths,
 `copied` or `groups`, which follow the skills, the plan, the checkout and the earlier runs: `recorded gate lines off the file` counts
 the files changed after their gate — before the writer's prompt was written, a STEP 2 line the writer names and leaves
@@ -1890,7 +1899,7 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   `<lens>/p<n>: <its text> — contradicted by <body VULN id>`.
 - Routed hand-offs (STEP Y): one line per hand-off — source lens/partition, target, the item, and its
   disposition. Then `routed: <count>`.
-- Ledger sink caller enumeration (STEP 2a): one row per ledger sink — sink `file:line`, the partition that
+- Ledger sink caller enumeration (STEP 2a): one row per ledger sink — sink `file:line`, the lens and partition that
   owned it, each entry point traced to with its hop chain, which were already reported, and which are new — the
   entry points and their labels as `python3 .llm-sast-scanner-cache/recheck.py --step2a` prints them (`previously
   reported`, `newly traced`, `prior report only`; two runs name one entry point in different forms, so the labels are
@@ -1908,7 +1917,7 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   `procedure lines: <k>/<n>` — the count of worker files whose first line is the `procedure:` line with the
   frontmatter versions; `k` equals `n` — then `contracts checked: <n>/<n>` and `stale worker files moved: <n>`, both
   copied from `scan-plan.md` (reports have lacked them, and recheck item (13) counts them) — then, when the plan
-  holds `worker not run:` lines, one line `uncovered: <lens>/p<n> — <f>/<mf> files, <l>/<ml> lines read after 3 attempts`
+  holds `worker not run:` lines, one line `uncovered: <lens>/p<n> — <f>/<mf> files, <l>/<ml> lines read after 5 attempts`
   per such pair, its numbers from the file's `coverage:` line — `0` when it has none — over the partition manifest's
   counts (recheck item (29) counts these lines against the worker files; a list marker before `uncovered:` is tolerated).
 - Per-lens-per-partition pass log: passes run, what the last pass added, stop reason, converged yes/no — copied from
@@ -1939,7 +1948,12 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   body <this run> vs <previous> | carried <c> | <mature | not mature>` — `k` the new keys of recheck item (12), the distinct ledger
   keys present after this run's write and absent from its pre-write copy, the number the memory run line's
   `new-confirmed` states, `f` the found-late
-  files of the base skill's Memory Protocol, the two `vs` pairs — `worker records` counted from the table's rows, `body` the
+  files of the base skill's Memory Protocol, counted as `python3 <this skill's directory>/recheck.py --found-late` prints
+  them, run from the target once the memory is written: each file holding a ledger key this run added, at the sink of a
+  `body`, `promoted` or `merged` row, and no row of the pre-write copy's ledger — a file an earlier run read and
+  found nothing in, 0 when the copy holds no earlier run's line. The memory's run line states the same count as
+  `found-late=<f>`, and `## Hotspots` holds a row for each file the command lists, a row naming its directory covering
+  it, so the next run reads those files first. Then the two `vs` pairs — `worker records` counted from the table's rows, `body` the
   body blocks, the close-out's `b + p` and the histogram total, never the `body` rows alone, because rows follow how a
   writer split multi-route records into promoted rows while blocks follow the findings — counted from this run's
   close-out and, for `<previous>`,
@@ -2115,6 +2129,12 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   that confirmed many new findings.** The streak had been asserted by the writer into a memory line no reader opens;
   it is now derived from the new-key and found-late counts and shown beside the record counts, which are evidence for
   the reader and not inputs.
+- **The found-late count is printed by the script because one writer read "swept clean before" as the files an earlier
+  run line had named swept clean.** It found none and wrote 0, although files held their first ledger key that
+  run, and none reached `## Hotspots`, the list that sends the next run into them first.
+- **The attempt cap counts the plan's dispatch lines because a resumed run started its attempts from zero.** A pair
+  re-run before the interruption was re-run again after it, past the cap, and the cap was raised from three to five so
+  that one resume after a first pass and its retry still fits.
 - **Class clearances are partition-scoped and checked against the body because one worker cleared a whole attack class
   from its partition.** It wrote "0 applicable production hits in the assigned partition" and
   stamped it `SAFE — no such production surface`; another worker's body finding of exactly that class sat in the
@@ -2453,7 +2473,7 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   `refuted` row instead of a carried one, a key withdrawn in every block has its ledger row superseded, the rest are
   carried as before; the appendix says which, and item (47) holds every such key to one outcome. A line the checker
   cannot read is shown on item (47)'s line and its key carried as before: failing the worker's gate on it would cost a
-  re-run and, past three attempts, an uncovered partition — more than the carry costs.
+  re-run and, past five attempts, an uncovered partition — more than the carry costs.
 - **A block never reads below a record merged into it because same-key merges in past reports sometimes kept the lower
   record**: a pair the table answers is listed to no one, so the record kept was whichever the writer took first — a
   HIGH injection record folded into a MEDIUM block read `STANDING`, others into LOW blocks outside `adv=` — and the

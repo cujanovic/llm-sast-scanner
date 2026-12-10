@@ -300,7 +300,32 @@ def record_set(d, C, plan, rep):
     last_rep = max(i for i, l in enumerate(lines) if re.match(r"^report:\s*" + re.escape(rep) + r"(?:[ \t]+\S.*)?\s*$", l))
     recorded = [l for l in lines[last_rep + 1:] if l.startswith("recheck: mismatches")]
     if recorded:
-        out(f"record  by the scan — {re.sub(r' — python3 .*', '', recorded[-1])}")
+        # the scan recorded a set, but a writer or repair may have edited the report AFTER recording it (fixing a flagged
+        # line without re-recording, or breaking one) — a fresh read-only recheck (no plan is appended) tells the report's
+        # true state. STEP 1/2 checks are dropped from the comparison: they depend on the session's environment, never on
+        # the report, so the wrapper's run can read them differently from the scan's without the report having changed.
+        STEP12 = {"script sha256", "ledger rows at start", "checks", "step 1 rows unchanged", "dispatch copy time",
+                  "wave rosters", "previous run residual", "header versions", "uncovered partitions"}
+
+        def step3(line):
+            s_ = re.sub(r"\s+—\s+python3 .*$", "", line.strip())  # drop the command hint so `mismatches 0 — python3 …` has no names
+            m = re.match(r"recheck: mismatches \d+(?:\s+—\s+(.*))?$", s_)
+            names = [n.strip() for n in (m.group(1).split(",") if m and m.group(1) else [])]
+            return frozenset(n for n in names if n and n not in STEP12)
+
+        fresh = None
+        if (C / "recheck.py").is_file():
+            r = subprocess.run(["python3", str(C / "recheck.py")], cwd=d, capture_output=True, text=True)
+            fresh = next((l for l in reversed((r.stdout + r.stderr).splitlines()) if l.startswith("recheck: mismatches")), None)
+        if fresh is not None and step3(fresh) != step3(recorded[-1]):
+            # stale: re-record so the plan's set matches the shipped report, and show both
+            rr = subprocess.run(["python3", str(C / "recheck.py"), "--record"], cwd=d, capture_output=True, text=True)
+            rec = next((l for l in (rr.stdout + rr.stderr).splitlines() if l.startswith("recorded:")), "re-recorded")
+            out(f"record  STALE — the scan recorded `{re.sub(r' — python3 .*', '', recorded[-1])}` but the report now rechecks "
+                f"`{re.sub(r' — python3 .*', '', fresh)}` (edited after the set was recorded); re-recorded — {rec[:160]}")
+        else:
+            out(f"record  by the scan — {re.sub(r' — python3 .*', '', recorded[-1])}"
+                + (" (a fresh recheck of the shipped report agrees)" if fresh is not None else ""))
     elif (C / "recheck.py").is_file():
         r = subprocess.run(["python3", str(C / "recheck.py"), "--record"], cwd=d, capture_output=True, text=True)
         rec = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("recorded:")), (r.stdout + r.stderr).strip()[-200:])
@@ -828,13 +853,36 @@ if [ "$POOLREC" = 1 ] && ! grep -q '^workers dispatched:' "$CACHE/scan-plan.md";
 fi
 export CODEX_DISPATCH_REC=$POOLREC CODEX_RVREC="$RVREC" CODEX_SKR="$SKR" CODEX_D2_PASS=first
 [ "$SKIP" -gt 0 ] && CODEX_D2_PASS=resume
+# the skill's attempt cap, counted from the dispatch lines the plan holds: a pair at the cap is started no more, in this
+# run or a resumed one, and one still unsealed is recorded `worker not run:` before STEP 3. Only a plan whose dispatch lines
+# this wrapper writes (POOLREC) at a skill version with the five-attempt cap is counted; any other runs as before
+CAP=0; [ "$POOLREC" = 1 ] && plan_ge "$CACHE/scan-plan.md" 2 30 28 && CAP=5
+pair_of() { local b; b=$(basename "$1" .md); printf '%s/p%s' "${b%-p*}" "${b##*-p}"; }
+n_att() { grep -cE "^$1: [^ ]+ [^ ]+ paths [0-9]+/[0-9]+" "$CACHE/scan-plan.md" 2>/dev/null || true; }
+under_cap() {  # the prompts given, less those whose pair already holds CAP dispatch lines
+  local out="" pf n; for pf in "$@"; do
+    if [ "$CAP" -gt 0 ]; then n=$(n_att "$(pair_of "$pf")"); [ "${n:-0}" -ge "$CAP" ] && { [ -n "${CAPQ:-}" ] || echo "D2  attempt cap: $(pair_of "$pf") holds $n dispatch lines (cap $CAP) — not started again" >&2; continue; }; fi
+    out="$out $pf"; done
+  echo "${out# }"
+}
+PENDING=$(under_cap $PENDING)
 if [ -n "$PENDING" ]; then echo "D2  running $(printf '%s\n' $PENDING | grep -c .) (pool $POOL, <= $((TIMEOUT/60))m each)"; run_d2 $PENDING; fi
-RETRY=$(pending_list)
+RETRY=$(CAPQ=1 under_cap $(pending_list))  # quiet: the first pass named the pairs at the cap
 if [ -n "$RETRY" ]; then echo "D2  retry $(printf '%s\n' $RETRY | grep -c .)"; CODEX_D2_PASS=retry; run_d2 $RETRY; fi
 
 # completeness gate — never consolidate a partial lens×partition set
-FAILED=""
-for pf in $DISPATCH; do base=$(basename "$pf" .md); result_done "$CACHE/deep-$base-results.md" || FAILED="$FAILED $base"; done
+FAILED=""; NOTRUN=""
+for pf in $DISPATCH; do base=$(basename "$pf" .md); result_done "$CACHE/deep-$base-results.md" && continue
+  pr_=$(pair_of "$pf")
+  if [ "$CAP" -gt 0 ] && [ "$(n_att "$pr_")" -ge "$CAP" ]; then  # the cap reached: a documented gap, as the skill records it
+    if ! grep -q "^worker not run: $pr_ " "$CACHE/scan-plan.md"; then
+      if [ -f "$CACHE/deep-$base-results.md" ]; then why_="sentinel absent"; else why_="result file absent"; fi
+      printf 'worker not run: %s — unfinished after %s attempts: %s\n' "$pr_" "$CAP" "$why_" >> "$CACHE/scan-plan.md"
+      echo "${YEL}D2  worker not run: $pr_${R} — unfinished after $CAP attempts: $why_ (recorded; the report names it uncovered)"
+    fi
+    NOTRUN="$NOTRUN $pr_"; continue
+  fi
+  FAILED="$FAILED $base"; done
 if [ -n "${FAILED# }" ]; then
   echo "${RED}ABORT${R}: workers did not complete (no sentinel):${FAILED}" >&2
   for b in $FAILED; do
@@ -892,7 +940,8 @@ else
   D3_NSA=""; D3_NSN=""
   [ "$NEWSCAN" = 1 ] && { D3_NSA=" This skill was invoked with the argument \`new-scan\`: apply every STEP 3 rule the skill conditions on new-scan."; D3_NSN=" Write a NEW timestamped report, named as STEP 3 names it ($RNAME); do not overwrite earlier reports."; }
   D3_NS="$D3_NSA$D3_NSN"
-  D3_PRE="Perform STEP 3 (consolidation) of the llm-sast-scanner-full-scan-loop skill. Every lens×partition worker file .llm-sast-scanner-cache/deep-*-p*-results.md is already written and ends with its <!-- LLM-SAST-COMPLETE lens=<lens> partition=p<n> ... --> sentinel; scan-plan.md, scope-manifest.txt and the partition manifests are present. Do NOT re-run or dispatch any worker. Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3. Merge and de-duplicate findings across all worker files exactly as STEP 3 directs (use recheck.py as the skill instructs), run the base skill Step 6 Adversarial Impact Validation ONCE over the consolidated set with adv=$ADV, and write the timestamped report under the name STEP 3 gives it ($RNAME) and render its .html triage view as STEP 3 directs (skill report structure: every finding one Finding Format record, per-severity histogram, a Body/histogram reconciliation line per severity, and a prominent INCOMPLETE warning in the Executive Summary if any worker reported NOT CONVERGED). This run was produced by the codex-scan wrapper, which executes STEP 1, the STEP 2 workers, and this STEP 3 as separate phases; the per-lens deep-*-p*-results.md files, each sealed with its converged completion sentinel, together with the per-worker codex-run-*.log files, ARE the authoritative record that every worker ran. Do NOT add an audit-trail, dispatch-history, at-dispatch-snapshot, or provenance-limitation caveat to the Executive Summary on the basis that the plan's own dispatch record lists fewer workers than ran — this wrapper starts each phase separately, so that is its normal phased design, not an incompleteness; the NOT CONVERGED warning above is unaffected and still required if any worker reports it. Write the ENTIRE report — the Executive Summary and every finding's prose (Description, Impact, remediation, Judge and Adversarial rationale) — in English, regardless of the language of the codebase; translate into English any non-English content from the worker result files you consolidate (they may be written in the codebase's language), and do not match the codebase's language. The only non-English text permitted is identifiers, string literals and file paths quoted verbatim from the code."
+  D3_NR=""; [ -n "${NOTRUN# }" ] && D3_NR=", except the files of the pairs scan-plan.md records as \`worker not run:\` under the skill's attempt cap (${NOTRUN# }): each stays exactly as its last worker left it, and STEP 3 treats it as that rule directs — its records dispositioned like any worker's, one \`uncovered:\` line for it in the Worker dispatch appendix, the Executive Summary naming it uncovered"
+  D3_PRE="Perform STEP 3 (consolidation) of the llm-sast-scanner-full-scan-loop skill. Every lens×partition worker file .llm-sast-scanner-cache/deep-*-p*-results.md is already written and ends with its <!-- LLM-SAST-COMPLETE lens=<lens> partition=p<n> ... --> sentinel${D3_NR}; scan-plan.md, scope-manifest.txt and the partition manifests are present. Do NOT re-run or dispatch any worker. Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3. Merge and de-duplicate findings across all worker files exactly as STEP 3 directs (use recheck.py as the skill instructs), run the base skill Step 6 Adversarial Impact Validation ONCE over the consolidated set with adv=$ADV, and write the timestamped report under the name STEP 3 gives it ($RNAME) and render its .html triage view as STEP 3 directs (skill report structure: every finding one Finding Format record, per-severity histogram, a Body/histogram reconciliation line per severity, and a prominent INCOMPLETE warning in the Executive Summary if any worker reported NOT CONVERGED). This run was produced by the codex-scan wrapper, which executes STEP 1, the STEP 2 workers, and this STEP 3 as separate phases; the per-lens deep-*-p*-results.md files, each sealed with its converged completion sentinel, together with the per-worker codex-run-*.log files, ARE the authoritative record that every worker ran. Do NOT add an audit-trail, dispatch-history, at-dispatch-snapshot, or provenance-limitation caveat to the Executive Summary on the basis that the plan's own dispatch record lists fewer workers than ran — this wrapper starts each phase separately, so that is its normal phased design, not an incompleteness; the NOT CONVERGED warning above is unaffected and still required if any worker reports it. Write the ENTIRE report — the Executive Summary and every finding's prose (Description, Impact, remediation, Judge and Adversarial rationale) — in English, regardless of the language of the codebase; translate into English any non-English content from the worker result files you consolidate (they may be written in the codebase's language), and do not match the codebase's language. The only non-English text permitted is identifiers, string literals and file paths quoted verbatim from the code."
   D3_POST=" As the single writer, update .llm-sast-scanner-cache/project-memory.md per the Project Memory Protocol. Append <!-- LLM-SAST-COMPLETE --> as the report's final line."
   D3_PROMPT="$D3_PRE$D3_NS$D3_POST"
   d3_own() {  # the plan's last report: row when it names this run's report — a file in the target root, its name timestamp

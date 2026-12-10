@@ -7,7 +7,9 @@ The report stays the checked record: the views count groups, the report's histog
 FROM the records, Pygments-highlighted Evidence in both themes, and the report's other text (summary, tables,
 appendix) rendered from its markdown. Escapes all report text (Evidence quotes scanned code). No JS, no external
 requests. The grouped markdown holds no `[SEVERITY] VULN-` record heading and no completion sentinel: read as a report,
-it fails.
+it fails. Both views open with one legend read once from the report: findings against groups with the report's own
+largest group as the example, what each verdict word its records carry means, and its Unverifiable entries — cards in
+the html view, the same text in the markdown view. A group card's Step 6 chip is coloured by its verdict word.
 
 Usage: report-to-triage-html.py REPORT.md [-o OUT.grouped.html] [--md-out OUT.grouped.md]
 With no -o/--md-out, writes both beside the report: its name with `.md` replaced by `.grouped.html` and
@@ -306,6 +308,16 @@ pre.evcode{margin:0;padding:12px 14px;overflow:auto;font-family:var(--mono);font
 .callout.adv{border-color:var(--warn);background:var(--warnbg)}.callout.adv .lab{color:var(--warn)}
 .flow{margin:6px 0;padding-left:20px}.flow li{font-family:var(--mono);font-size:12px;color:var(--muted);margin:2px 0}
 .field.ref{color:var(--muted);font-size:13px;margin-top:12px}
+.chip.v.DOWNGRADED,.chip.v.DISPUTED{border-color:var(--warn);color:var(--warn)}.chip.v.WITHDRAWN,.chip.v.NOVERDICT{border-color:var(--line);color:var(--muted)}
+.lg{margin:0 0 20px}.lg h2{font-size:15px;margin:0 0 10px}.lg p{font-size:13.5px;line-height:1.5;margin:4px 0}.lg code{overflow-wrap:anywhere}
+.lg .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.lg .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.lg .card h3{margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.lg .big{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;margin:2px 0 6px}.lg .big .n{font-size:24px;font-weight:700}.lg .big .u{color:var(--muted);font-size:12.5px}.lg .big .arr{color:var(--muted);font-size:18px}
+.lg .row{display:flex;gap:9px;align-items:flex-start;margin:7px 0;font-size:13.5px;line-height:1.45}.lg .row .chip{flex:0 0 auto;margin-top:1px}
+.lg .m{color:var(--muted);font-size:12.5px;margin-top:8px}
+.lg .ex{margin-top:9px;padding:8px 10px;border-radius:8px;background:var(--panel2);border:1px dashed var(--line);font-size:13px;line-height:1.5}
+.lg .unv{margin-top:10px;display:flex;gap:10px;align-items:center;background:var(--notebg);border:1px solid var(--line);border-left:3px solid var(--note);border-radius:8px;padding:9px 12px;font-size:13.5px}.lg .unv .n{font-size:18px;font-weight:700}
 """
 
 def card_body(b):
@@ -417,6 +429,176 @@ def group_word(n):
     return f"{n} group" + ("" if n == 1 else "s")
 
 
+# The legend's verdict words — (word, label, meaning) in the order shown; a word is listed only where a record carries it.
+VERDICT_HELP = (
+    ("CONFIRMED", "Confirmed", "Every check passed: reachable, nothing on the way makes the input safe, the attack works."),
+    ("LIKELY", "Likely", "Most checks passed; one uncertainty remains."))
+STEP6_HELP = (
+    ("STANDING", "Standing", "A second, adversarial review could not disprove it. Severity kept."),
+    ("DOWNGRADED", "Downgraded", "Real, but needs something extra — a privileged position, a non-default setting, or "
+                                 "another finding first. Severity shown is already lowered."),
+    ("DISPUTED", "Disputed", "Reasonable doubt it can be exploited in practice, on a point the code does not settle. "
+                             "Severity shown is already lowered."),
+    ("WITHDRAWN", "Withdrawn", "No believable attack despite the bug; normally dropped from the report."))
+NO_WORD = "No verdict word: the review did not judge it (for example, its severity was not sent to review)."
+FINDING_TXT = "A **finding** is one entry point reaching vulnerable code — the size of the exposure."
+GROUP_TXT = "A **group** is findings on the same line, type, severity and verdict — roughly one fix."
+SAME_TXT = "Every group here holds one finding, so the two numbers are equal."
+
+
+def step6_chip(word):
+    """A group card's chip class for its Step 6 word: the verdict itself, else NOVERDICT — never the report's text."""
+    return word if word in VERDICT_WORDS else "NOVERDICT"
+
+
+def legend_example(seq):
+    """This report's own example: the first largest group of the highest severity whose findings outnumber its groups,
+    at a sink with a line — (severity, its findings, its groups, first id, members, sink, distinct entry points) — or None."""
+    nf, ng = {}, group_counts(seq)
+    for x in seq:
+        if x[0] == "group":
+            nf[x[1][0]] = nf.get(x[1][0], 0) + len(x[2])
+    for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+        if nf.get(s, 0) <= ng.get(s, 0):
+            continue
+        cands = [x for x in seq if x[0] == "group" and x[1][0] == s and len(x[2]) > 1 and re.search(r":\d+$", x[1][1])]
+        if not cands:
+            continue
+        (_, sink, _, _), members = max(cands, key=lambda x: len(x[2]))[1:]  # the first of the largest
+        eps = [" ".join(rec_fields(m)[0].get("Entry point", "").split()) for m in members]
+        return s, nf[s], ng[s], members[0]["id"], len(members), sink, all(eps) and len(set(eps)) == len(members)
+    return None
+
+
+def example_text(ex, path):
+    """The example after its severity, with `path` standing for the sink: (before the path, after it)."""
+    s, nf, ng, first, n, sink, distinct = ex
+    before = f"{nf} findings in {group_word(ng)}. {first} and {n - 1} more " + ("reach" if distinct else "sit at")
+    after = (f"from {n} entry points — " if distinct else "— ") + f"one fix covers {'both' if n == 2 else f'all {n}'}."
+    return before, after
+
+
+# The report's Unverifiable section and its entries: an entry's line opens with its id, after any `#` marks and its
+# `[UNVERIFIABLE]` tag, then ` — ` and its title; a `needs context:` line, or a summary bullet naming an entry, is none.
+UNV_SECTION = re.compile(r"^#{1,3}\s+\**(Unverifiable(?:\s+Findings)?)\**\s*$", re.I)
+UNV_ENTRY = re.compile(r"^(?:#+ )?\**(?:\[UNVERIFIABLE\]\**\s*)?\**((?:UNV|VULN)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\**\s+[—–-]\s")
+UNV_TAG = re.compile(r"^(?:#+ )?\**\[UNVERIFIABLE\]", re.I)
+
+
+def unverifiable_entries(seq):
+    """(entry ids, the section's heading) from the report's text before its appendix: the entries under an
+    `Unverifiable` / `Unverifiable Findings` heading up to the next `#`/`##` heading that is no entry, and any line
+    tagged `[UNVERIFIABLE]` with an id."""
+    ids, title = [], ""
+    for x in seq:
+        if x[0] != "prose":
+            continue
+        L = x[1]["lines"]; fl = fenced_lines(L); inside = False
+        for k, l in enumerate(L):
+            if k in fl:
+                continue
+            h = UNV_SECTION.match(l)
+            if h:
+                inside, title = True, title or h.group(1)
+                continue
+            m = UNV_ENTRY.match(l)
+            if inside and re.match(r"^#{1,2}\s", l) and not m:
+                inside = False
+            if m and (inside or UNV_TAG.match(l)):
+                ids.append(m.group(1))
+    return ids, title
+
+
+def unverifiable_text(n, title):
+    where = f"listed under {title.title()}" if title else "marked `[UNVERIFIABLE]` in the report"
+    return ((f"A question the code alone can't settle, {where}. Its" if n == 1 else
+             f"Questions the code alone can't settle, {where}. Each") + " `Blocked by:` line says what is missing. Not in the totals.")
+
+
+def legend_parts(seq):
+    """What the legend shows, read once for both views: None when the report has no record and no Unverifiable entry."""
+    recs = [m for x in seq if x[0] == "group" for m in x[2]]
+    uids, utitle = unverifiable_entries(seq)
+    if not recs and not uids:
+        return None
+    have = {r["verdict"] for r in recs}
+    words = {step6_word(rec_fields(r)[0].get("Adversarial", "")) for r in recs}
+    rev = [h for h in STEP6_HELP if h[0] in words]
+    return {"n": len(recs), "g": sum(1 for x in seq if x[0] == "group"), "ex": legend_example(seq) if recs else None,
+            "conf": [h for h in VERDICT_HELP if h[0] in have], "rev": rev,  # a scan run without the review: no review block
+            "noword": bool(rev) and bool(words - set(VERDICT_WORDS)),
+            "unv": (len(uids), utitle) if uids else None}
+
+
+def count_line(n, g):
+    return f"{n} finding{'' if n == 1 else 's'} → {group_word(g)}"
+
+
+def legend_lines(seq):
+    """The legend as the markdown view shows it, between the counts and the report's text: one line per paragraph and
+    per item — findings against groups with this report's example, the verdict words its records carry, its
+    Unverifiable entries."""
+    P = legend_parts(seq)
+    if not P:
+        return []
+    o = ["## How to read this report", ""]
+    if P["n"]:
+        o += [f"**Findings vs groups** — {count_line(P['n'], P['g'])}.", "", "- " + FINDING_TXT, "- " + GROUP_TXT]
+        if P["ex"]:
+            b, a = example_text(P["ex"], P["ex"][5])
+            o.append(f"- Example: **{P['ex'][0].title()}** — {b} `{P['ex'][5]}` {a}")
+        elif P["n"] == P["g"]:
+            o.append("- " + SAME_TXT)
+        o.append("")
+    if P["conf"]:
+        o += ["**How sure the scanner is**", ""] + [f"- **{lab}**: {t}" for _, lab, t in P["conf"]] + [""]
+    if P["rev"]:
+        o += ["**Adversarial review** — the word that opens each finding's `Adversarial:` line", ""]
+        o += [f"- **{lab}**: {t}" for _, lab, t in P["rev"]] + (["- " + NO_WORD] if P["noword"] else []) + [""]
+    if P["unv"]:
+        o += [f"**Unverifiable · {P['unv'][0]}** — {unverifiable_text(*P['unv'])}", ""]
+    return o[:-1] if o[-1] == "" else o
+
+
+def short_path(p):
+    """A sink path as the html legend's card shows it: whole when short, else `…/` and its last two parts."""
+    return p if len(p) <= 44 else "…/" + "/".join(p.split("/")[-2:])
+
+
+def legend_html(seq):
+    """The legend as the html view shows it: a card per block in one grid, the Unverifiable entries in a bar below; the
+    same parts as the markdown view, every value escaped."""
+    P = legend_parts(seq)
+    if not P:
+        return ""
+    E = html.escape
+    row = lambda tok, lab, t: f'<div class="row"><span class="chip v {tok}">{E(lab)}</span><span>{md_inline(t)}</span></div>'
+    cards = []
+    if P["n"]:
+        n, g = P["n"], P["g"]
+        c = (f'<div class="card"><h3>Findings vs groups</h3><div class="big"><span class="n">{n}</span>'
+             f'<span class="u">finding{"" if n == 1 else "s"}</span><span class="arr">→</span><span class="n">{g}</span>'
+             f'<span class="u">group{"" if g == 1 else "s"}</span></div><p>{md_inline(FINDING_TXT)}</p><p>{md_inline(GROUP_TXT)}</p>')
+        if P["ex"]:
+            s, sink = P["ex"][0], P["ex"][5]
+            b, a = example_text(P["ex"], sink)
+            c += (f'<div class="ex"><span class="chip {s}">{s.title()}</span> {E(b)} '
+                  f'<code title="{E(sink)}">{E(short_path(sink))}</code> {E(a)}</div>')
+        elif n == g:
+            c += f'<div class="ex">{md_inline(SAME_TXT)}</div>'
+        cards.append(c + "</div>")
+    if P["conf"]:
+        cards.append('<div class="card"><h3>How sure the scanner is</h3>' + "".join(row(w, lab, t) for w, lab, t in P["conf"]) + "</div>")
+    if P["rev"]:
+        cards.append('<div class="card"><h3>Adversarial review</h3>' + "".join(row(w, lab, t) for w, lab, t in P["rev"])
+                     + (f'<p class="m">{md_inline(NO_WORD)}</p>' if P["noword"] else "") + "</div>")
+    out = '<section class="lg"><h2>How to read this report</h2>' + (f'<div class="grid">{"".join(cards)}</div>' if cards else "")
+    if P["unv"]:
+        out += (f'<div class="unv"><span class="n">{P["unv"][0]}</span><span><strong>Unverifiable.</strong> '
+                f'{md_inline(unverifiable_text(*P["unv"]))}</span></div>')
+    return out + "</section>"
+
+
 def render_grouped(blocks, title):
     recs = [b for b in blocks if b["type"] == "rec"]
     counts = {}
@@ -433,8 +615,11 @@ def render_grouped(blocks, title):
            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">',
            f'<title>{html.escape(title)}</title><style>{CSS}\n{pyg_css()}</style></head><body><div class="wrap">',
            f'<h1>{html.escape(title)}</h1><div class="sub">Grouped triage view · {len(recs)} findings in {ngroups} groups · '
-           f'a group is one severity, sink line, class and Step 6 verdict · generated from the report (counts from records)</div>',
+           f'generated from the report (counts from records)</div>',
            f'<div class="dash">{tiles}</div>']
+    leg = legend_html(seq)  # between the tiles and the report's own text, open, as the markdown view shows it
+    if leg:
+        out.append(leg)
     for x in seq:
         if x[0] == "appendix":
             out.append(f'<section class="doc"><h2>Appendix</h2><p>The scan&#x27;s audit trail — disposition table, ledger, coverage, '
@@ -453,7 +638,7 @@ def render_grouped(blocks, title):
         rows = "".join(f'<tr><td>{html.escape(m["id"])}</td><td>{md_inline(rec_fields(m)[0].get("Entry point", ""))}</td>'
                        f'<td>{md_inline(rec_fields(m)[0].get("Adversarial", ""))}</td></tr>' for m in members)
         gsumm = (f'<span class="chip {sev}">{sev.title()}</span> <strong>{html.escape(group_ids(members))} — {html.escape(cls)} at {html.escape(sink)}</strong> '
-                 f'<span class="chip v">{html.escape(word)}</span> <span class="oneline">— {len(members)} findings</span>')
+                 f'<span class="chip v {step6_chip(word)}">{html.escape(word)}</span> <span class="oneline">— {len(members)} findings</span>')
         out.append(f'<details class="tri {sev}"><summary>{gsumm}</summary><div class="body">'
                    f'<div class="field"><span class="lab">Representative.</span> {html.escape(members[0]["id"])} — the record below; '
                    f'every member is in the table after it, its full record in the report.</div>{body}'
@@ -471,9 +656,8 @@ def grouped_md(seq, report_name, n_recs):
     (`### <SEVERITY> · …`, never a `[SEVERITY] VULN-` record heading), no completion sentinel."""
     ng = sum(1 for x in seq if x[0] == "group")
     o = [f"# Grouped view — {report_name}", "",
-         f"{n_recs} findings in {ng} groups. A group is one severity, sink line, class and Step 6 verdict; a group of several "
-         f"shows its first record and a table of every member. `{report_name}` is the checked record — its histogram counts "
-         "findings, this view counts groups.", ""]
+         f"{n_recs} findings in {ng} groups. A group of several shows its first record and a table of every member. "
+         f"`{report_name}` is the checked record — its histogram counts findings, this view counts groups.", ""]
     # findings and groups per severity, as the html view's tiles show them: a plain line, never a heading
     nf, ngs = {}, group_counts(seq)
     for x in seq:
@@ -482,6 +666,9 @@ def grouped_md(seq, report_name, n_recs):
     sevs = [s_ for s_ in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") if nf.get(s_)]
     if sevs:
         o += ["Findings (groups) by severity: " + " · ".join(f"{s_.title()} {nf[s_]} ({group_word(ngs.get(s_, 0))})" for s_ in sevs) + ".", ""]
+    leg = legend_lines(seq)  # the html view's legend, the same lines
+    if leg:
+        o += leg + [""]
     for x in seq:
         if x[0] == "appendix":
             o += ["## Appendix", "", f"The scan's audit trail — disposition table, ledger, coverage, pass logs — is in `{report_name}`, not repeated here.", ""]
@@ -531,6 +718,11 @@ def selfcheck(text, htmlout, mdout, blocks, recs, seq):
     foreign = tags - ALLOWED
     if foreign:
         warns.append(f"non-allowlisted tags emitted: {sorted(foreign)}")
+    # the legend names ids and a sink of its own: the content checks below read each view without it
+    leg_h, leg_m = legend_html(seq), "\n".join(legend_lines(seq))
+    if leg_h and (htmlout.count(leg_h) != 1 or mdout.count(leg_m) != 1):
+        warns.append("the legend is not in each view exactly once")
+    htmlout, mdout = htmlout.replace(leg_h, "", 1), mdout.replace(leg_m, "", 1)
     nrm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
     hay = nrm(html.unescape(re.sub(r"<[^>]+>", " ", htmlout)))  # computed ONCE
     missing = 0

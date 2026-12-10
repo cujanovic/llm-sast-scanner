@@ -288,7 +288,32 @@ def record_set(d, C, plan, rep):
     last_rep = max(i for i, l in enumerate(lines) if re.match(r"^report:\s*" + re.escape(rep) + r"(?:[ \t]+\S.*)?\s*$", l))
     recorded = [l for l in lines[last_rep + 1:] if l.startswith("recheck: mismatches")]
     if recorded:
-        out(f"record  by the scan — {re.sub(r' — python3 .*', '', recorded[-1])}")
+        # the scan recorded a set, but a writer or repair may have edited the report AFTER recording it (fixing a flagged
+        # line without re-recording, or breaking one) — a fresh read-only recheck (no plan is appended) tells the report's
+        # true state. STEP 1/2 checks are dropped from the comparison: they depend on the session's environment, never on
+        # the report, so the wrapper's run can read them differently from the scan's without the report having changed.
+        STEP12 = {"script sha256", "ledger rows at start", "checks", "step 1 rows unchanged", "dispatch copy time",
+                  "wave rosters", "previous run residual", "header versions", "uncovered partitions"}
+
+        def step3(line):
+            s_ = re.sub(r"\s+—\s+python3 .*$", "", line.strip())  # drop the command hint so `mismatches 0 — python3 …` has no names
+            m = re.match(r"recheck: mismatches \d+(?:\s+—\s+(.*))?$", s_)
+            names = [n.strip() for n in (m.group(1).split(",") if m and m.group(1) else [])]
+            return frozenset(n for n in names if n and n not in STEP12)
+
+        fresh = None
+        if (C / "recheck.py").is_file():
+            r = subprocess.run(["python3", str(C / "recheck.py")], cwd=d, capture_output=True, text=True)
+            fresh = next((l for l in reversed((r.stdout + r.stderr).splitlines()) if l.startswith("recheck: mismatches")), None)
+        if fresh is not None and step3(fresh) != step3(recorded[-1]):
+            # stale: re-record so the plan's set matches the shipped report, and show both
+            rr = subprocess.run(["python3", str(C / "recheck.py"), "--record"], cwd=d, capture_output=True, text=True)
+            rec = next((l for l in (rr.stdout + rr.stderr).splitlines() if l.startswith("recorded:")), "re-recorded")
+            out(f"record  STALE — the scan recorded `{re.sub(r' — python3 .*', '', recorded[-1])}` but the report now rechecks "
+                f"`{re.sub(r' — python3 .*', '', fresh)}` (edited after the set was recorded); re-recorded — {rec[:160]}")
+        else:
+            out(f"record  by the scan — {re.sub(r' — python3 .*', '', recorded[-1])}"
+                + (" (a fresh recheck of the shipped report agrees)" if fresh is not None else ""))
     elif (C / "recheck.py").is_file():
         r = subprocess.run(["python3", str(C / "recheck.py"), "--record"], cwd=d, capture_output=True, text=True)
         rec = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("recorded:")), (r.stdout + r.stderr).strip()[-200:])
@@ -598,16 +623,56 @@ MAXS="${DEVIN_FLAG_STARTS:-3}"; FB="${DEVIN_FLAG_FALLBACK_MODEL-gpt-5-6-luna-xhi
 CFG=${DEVIN_MODEL:-$(python3 -c "import json,os; print(json.load(open(os.path.expanduser('~/.config/devin/config.json')))['agent']['model'])" 2>/dev/null)}
 [ "$FB" = "$CFG" ] && FB=""; [ -n "$FB" ] || FBN=0; TOTAL=$((MAXS+FBN))
 CONT="The previous turn of this session ended with a provider refusal. Continue this session's task from where it stopped, by the same skill procedure and the same requests it made — its subagents included — and do not redo work already written."
-n=0; STARTS=""; RESUME=""; MARK=$(mktemp "${TMPDIR:-/tmp}/devin-start.XXXXXX")
+# A skill run whose session ends its turn with exit 0 but no sealed report of this invocation (a full-scan-loop or
+# convergence-loop plan written by it, and no `*sast_report-*.md` newer than it ending with the completion sentinel) has
+# stopped before the procedure's end: the session is resumed with a message to continue, up to DEVIN_STOP_CONTINUES
+# times (default 2; 0 turns it off). Only a sealed report ends such a run; these continues do not use up the starts above.
+NCMAX="${DEVIN_STOP_CONTINUES:-2}"
+CONT_STOP="The previous turn of this session ended before the skill's report was written, so the procedure is not finished. Continue this session's task from where it stopped, by the same skill procedure and the same requests it made — its subagents included — and do not redo work already written."
+stopped_early() {  # a skill run of this invocation left no sealed report: its plan written since the invocation began, no
+  # report since then ending with the completion sentinel (mtimes read to the second the invocation began, not with -nt)
+  case "$PROMPT" in llm-sast-scanner-full-scan-loop*|llm-sast-scanner-convergence-loop*) ;; *) return 1 ;; esac
+  python3 - "$TGT" "$start" <<'PY'
+import glob, os, sys
+t, s = sys.argv[1], int(sys.argv[2])
+pl = os.path.join(t, ".llm-sast-scanner-cache", "scan-plan.md")
+if not os.path.isfile(pl) or int(os.path.getmtime(pl)) < s:
+    sys.exit(1)
+for r in glob.glob(os.path.join(t, "*sast_report-*.md")):
+    if r.endswith(".grouped.md") or int(os.path.getmtime(r)) < s:
+        continue
+    with open(r, "rb") as f:
+        f.seek(max(0, os.path.getsize(r) - 400))
+        if b"LLM-SAST-COMPLETE" in f.read():
+            sys.exit(1)
+sys.exit(0)
+PY
+}
+n=0; nc=0; CONTD=0; NOREPORT=0; CM="$CONT"; STARTS=""; RESUME=""; MARK=$(mktemp "${TMPDIR:-/tmp}/devin-start.XXXXXX")
 while :; do
-  n=$((n+1)); astart=$(date +%s); touch "$MARK"
+  if [ "$CONTD" = 1 ]; then CONTD=0; else n=$((n+1)); fi; astart=$(date +%s); touch "$MARK"
   MF=(); [ "$n" -gt "$MAXS" ] && MF=(--model "$FB")
   if [ -n "$RESUME" ]; then
-    devin --permission-mode dangerous --export "$DIR/devin-transcript.json" -r "$RESUME" "${MF[@]+"${MF[@]}"}" -p "$CONT" > "$LOG" 2>&1
+    devin --permission-mode dangerous --export "$DIR/devin-transcript.json" -r "$RESUME" "${MF[@]+"${MF[@]}"}" -p "$CM" > "$LOG" 2>&1
   else
     devin --permission-mode dangerous --export "$DIR/devin-transcript.json" "${MF[@]+"${MF[@]}"}" -p "$SEND" > "$LOG" 2>&1
   fi
   rc=$?
+  if [ "$rc" = 0 ] && [ "$SKILLRUN" = 1 ] && stopped_early; then
+    if [ "$nc" -ge "$NCMAX" ]; then
+      echo "[devin-scan] the session ended its turn with no sealed report after $nc continue(s) — no more continues; re-run devin-scan to resume" | tee -a "$LOG"; rc=3; NOREPORT=1; break
+    fi
+    mkdir -p "$DIR/.llm-sast-scanner-cache"; tr_="$DIR/.llm-sast-scanner-cache/devin-transcript-cont$((nc+1)).json"
+    mv -f "$DIR/devin-transcript.json" "$tr_" 2>/dev/null || tr_=""
+    sid=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('session_id') or '')" "$tr_" 2>/dev/null)
+    [ -n "$sid" ] || sid="$RESUME"
+    if [ -z "$sid" ]; then
+      echo "[devin-scan] the session ended its turn with no sealed report — no session id in its transcript to continue; re-run devin-scan to resume" | tee -a "$LOG"; rc=3; NOREPORT=1; break
+    fi
+    nc=$((nc+1)); RESUME="$sid"; CM="$CONT_STOP"; CONTD=1
+    echo "[devin-scan] the session ended its turn with no sealed report (exit 0) — continuing it ($nc of $NCMAX, resuming session $sid)" | tee -a "$LOG"
+    sleep "${DEVIN_FLAG_PAUSE:-10}"; LOG="$DIR/devin-run-$(date +%Y%m%d-%H%M%S)-c$nc.log"; continue
+  fi
   [ "$rc" = 0 ] || [ "$SKILLRUN" = 0 ] && break
   grep -qE 'Provider refusal|"cognition\.ai/errorKind": "content_filter"' "$LOG" 2>/dev/null || break
   work=$( { find "$DIR/.llm-sast-scanner-cache" -maxdepth 1 -name 'deep-*-results.md' -newer "$MARK"; find "$DIR" -maxdepth 1 -name '*sast_report-*' -newer "$MARK"; } 2>/dev/null | head -2 | xargs -n1 basename 2>/dev/null | tr '\n' ' ')
@@ -620,7 +685,7 @@ while :; do
     if [ -z "$sid" ]; then
       echo "[devin-scan] provider refusal on start $n after work was written (${work% }) — no session id in its transcript to resume; re-run devin-scan to start over" | tee -a "$LOG"; break
     fi
-    RESUME="$sid"; how="resuming session $sid"
+    RESUME="$sid"; CM="$CONT"; how="resuming session $sid"
   else
     STARTS="$STARTS $astart|$LOG|$tr_"; how="a new run in place"  # its own session: its usage is reported apart
   fi
@@ -654,3 +719,5 @@ for s_ in $STARTS; do  # every refused start's usage first, then the last start'
   [ -n "$tr_" ] && usage "$DIR" "$st_" "$tr_" "$LOG" 2>&1
 done
 usage "$DIR" "$start" "$DIR/devin-transcript.json" "$LOG" 2>&1
+# a skill run that ended with no sealed report after its continues exits 3, so a caller reading $? sees it
+if [ "${NOREPORT:-0}" = 1 ]; then exit 3; fi

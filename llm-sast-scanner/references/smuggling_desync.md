@@ -1,7 +1,7 @@
 ---
 name: smuggling_desync
-version: "0.1"
-description: Detect HTTP Request Smuggling and desync vulnerabilities arising from inconsistent Content-Length vs Transfer-Encoding handling between frontend proxy and backend server, custom HTTP parser/proxy implementation bugs (bare CR/LF delimiters, whitespace before colon, chunk-extension mishandling, obs-fold, dual framing headers), and client-side / pause-based desync.
+version: "0.2"
+description: Detect HTTP Request Smuggling and desync vulnerabilities arising from inconsistent Content-Length vs Transfer-Encoding handling between frontend proxy and backend server, custom HTTP parser/proxy implementation bugs (bare CR/LF delimiters, whitespace before colon, chunk-extension mishandling, obs-fold, dual framing headers, chunked recognized by a case-sensitive compare), and client-side / pause-based desync.
 ---
 
 # HTTP Request Smuggling / Desync
@@ -137,7 +137,8 @@ Beyond opt-in lenient flags, the smuggling bug is often **in the request-parsing
 - **Bare CR / bare LF as a line delimiter.** Header/request lines MUST be delimited by full `CRLF`. Code that splits on `\n` alone (or treats a lone `\r` as end-of-line) desyncs against a hop that requires `CRLF`. Recon: `split('\n')` / `indexOf('\n')` / `readLine` over raw header bytes without rejecting a `\r` not followed by `\n`.
 - **Whitespace around the header name / before the colon.** Accepting `Content-Length : 5` (SP/HTAB before `:`) or trimming the name lets one hop see the header and another ignore it. RFC forbids whitespace between field-name and `:` (must reject with 400). Recon: header parsers that `trim()` the name or scan for `:` ignoring leading WS.
 - **Chunk-extension mishandling.** A chunked decoder that skips bytes until `\r` but tolerates an embedded `\n` (or any byte outside `0x09,0x21-0x7E,0x80-0xFF`) in the `chunk-ext` region lets `\n`-based smuggling through. Recon: chunked decoders that "ignore until CR" without validating chunk-ext bytes or requiring `CRLF`.
-- **Dual / obfuscated framing headers not rejected.** Forwarding *or* accepting both `Content-Length` and `Transfer-Encoding`, duplicate `Content-Length`, `Transfer-Encoding: chunked` plus a junk second TE, or TE values matched case-insensitively/substring (`xchunked`). A compliant server returns 400; lenient code picks one and forwards the other.
+- **Dual / obfuscated framing headers not rejected.** Forwarding *or* accepting both `Content-Length` and `Transfer-Encoding`, duplicate `Content-Length`, `Transfer-Encoding: chunked` plus a junk second TE, or a TE value matched by substring (`xchunked`). A compliant server returns 400; lenient code picks one and forwards the other.
+- **Chunked recognized by an exact, case-sensitive compare.** Transfer-coding names are case-insensitive (RFC 9112 §7), so code that decides framing itself with `te == "chunked"`, `.includes("chunked")` on raw tokens or `"chunked".equals(te)` reads `Chunked` — or `gzip, chunked` — as no body while a conforming hop reads it as chunked; the unread chunks are parsed as the next request on the reused connection. A `Transfer-Encoding` the code does not recognize must be refused (400/501), never treated as no body. SAFE: match the final coding case-insensitively and refuse anything else.
 - **Obsolete line folding (`obs-fold`).** Honoring leading-space continuation lines in headers (multi-line header parsing) reintroduces classic smuggling; modern parsers must reject.
 - **Trailing-header injection.** Promoting chunked trailer fields into the main header set lets a smuggled `Transfer-Encoding`/`Host` ride in trailers.
 

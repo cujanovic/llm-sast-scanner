@@ -1,6 +1,6 @@
 ---
 name: ssti
-version: "0.4"
+version: "0.5"
 description: Detect Server-Side Template Injection where user input controls the template string itself, not just template variables.
 ---
 
@@ -331,11 +331,11 @@ The engine determines whether template control yields **RCE** (Critical) or only
 
 | Tier | Engines | Default impact |
 |------|---------|----------------|
-| **Critical — RCE-by-design** | Jinja2, Mako (Python); Twig (PHP); FreeMarker, Velocity, Pebble, Jinjava (Java); ERB, Slim, Haml (Ruby); EJS, `_.template` (Lodash), Swig, Pug, `eta`, `squirrelly`, `haml-coffee` (JS); Go `text/template`→method calls; Smarty, Blade (PHP); Scriban-unsandboxed (.NET) | Server-side template control → **RCE** |
-| **High — sandboxed but escapable / object-graph reachable** | Handlebars(+helpers), Nunjucks, Thymeleaf (non-SpEL), DotLiquid, Fluid, Handlebars.Net | Data exfil / SSRF / partial RCE via helpers or `constructor` chains; treat as RCE candidate until disproven |
-| **Medium — logic-less / strongly sandboxed** | Mustache, Liquid (Shopify), Go `html/template` (autoescape) | Stored/reflected data injection, XSS, info leak — not RCE absent an escape |
+| **Critical — RCE-by-design** | Jinja2, Mako (Python); Twig (PHP); FreeMarker, Velocity, Pebble, Jinjava (Java); ERB, Slim, Haml (Ruby); EJS, `_.template` (Lodash), Swig, Pug, `eta`, `squirrelly`, `haml-coffee` (JS); Go `text/template` and `html/template` (a controlled template source calls the data's exported methods with arguments; autoescape changes only the output); Smarty, Blade (PHP); Scriban-unsandboxed (.NET) | Server-side template control → **RCE** |
+| **High — sandboxed but escapable / object-graph reachable** | Handlebars(+helpers), Nunjucks, Thymeleaf (non-SpEL), DotLiquid, Fluid, Handlebars.Net, Django templates (only `_`-prefixed names are refused; zero-argument methods are called on lookup) | Data exfil / SSRF / partial RCE via helpers or `constructor` chains; treat as RCE candidate until disproven |
+| **Medium — logic-less / strongly sandboxed** | Mustache, Liquid (Shopify) | Stored/reflected data injection, XSS, info leak — not RCE absent an escape |
 
-Notes: a Critical/High engine plus a *template-string* sink (not a variable slot) = report **Critical/High**; a Medium engine still warrants an XSS/info-leak check. Sandbox/allowlist that the version genuinely enforces can downgrade — blocklist filtering of `{{`/`<%` cannot (see barriers above).
+Notes: a Critical/High engine plus a *template-string* sink (not a variable slot) = report **Critical/High**; a Medium engine still warrants an XSS/info-leak check. An engine this table omits, or a sandbox claim, is rated by what a controlled template can reach: when lookups resolve attributes of context objects and call their methods, the reachable objects decide — a filesystem path, a database or client handle, a file-reading or command-running method, or a frame/module reference is at least **High**, and **Critical** once it reaches code execution or credentials. An underscore-name block, autoescape or a text/plain response is not a sandbox. Sandbox/allowlist that the version genuinely enforces can downgrade — blocklist filtering of `{{`/`<%` cannot (see barriers above).
 
 ## Safe Patterns
 
