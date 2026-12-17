@@ -2630,11 +2630,42 @@ def step2a_lines(target: Path) -> tuple[int, list[str]]:
     return 0, out
 
 
+# the references each base lens owns: its classes' files first, the ones a stack gate may drop (the convergence-loop
+# skill's REFERENCE LOADING list, and the chain-specific smart-contract references beside it) second; every reference
+# file is in exactly one row. STEP 2a's ledger slice reads a base lens's classes from its row (SLICE_FROM on).
+LENS_REFERENCES = {
+    "injection": ("sql_injection xss ssti rce environment_variable_injection csv_injection log_injection",
+                  "client_side_prototype_pollution ssi_injection esi_injection nosql_injection graphql_injection xxe "
+                  "expression_language_injection ldap_injection xpath_injection prompt_injection insecure_output_handling dom_clobbering"),
+    "access-auth": ("idor privilege_escalation authentication_jwt oauth_oidc_misconfiguration default_credentials hardcoded_secrets "
+                    "brute_force business_logic http_method_tamper verification_code_abuse session_fixation session_puzzling "
+                    "reverse_proxy_access_bypass email_parser_differential mass_assignment api_security webhook_integration_security",
+                    "baas_security excessive_agency rag_vector_security mcp_security grpc_security"),
+    "crypto-data": ("weak_crypto_hash information_disclosure insecure_cookie trust_boundary xff_spoofing shared_client_cache_leak "
+                    "cleartext_transmission certificate_validation privacy_data_protection",
+                    "system_prompt_leakage"),
+    "server-side": ("ssrf path_traversal_lfi_rfi insecure_deserialization arbitrary_file_upload race_conditions insecure_temp_file file_permissions",
+                    "client_side_path_traversal server_side_prototype_pollution jndi_injection batch_etl_pipeline_security"),
+    "protocol-infra": ("csrf open_redirect smuggling_desync http_response_splitting host_header_poisoning correlation_header_injection "
+                       "cors_misconfiguration xssi_jsonp web_cache_deception denial_of_service regex_injection_redos cve_patterns",
+                       "reverse_tabnabbing websocket_security postmessage_security clickjacking graphql_dos content_security_policy xs_leaks"),
+    "hardening-platform": ("output_encoding input_validation hardcoded_code_backdoor dependency_confusion supply_chain_security",
+                           "format_string_injection aspnet_security_misconfig ml_supply_chain_poisoning ai_editor_config_poisoning php_security "
+                           "typo3_security android_security ios_security electron_desktop_security memory_safety_c_cpp smart_contract_security "
+                           "solana_smart_contract_security move_aptos_security substrate_pallet_security tron_smart_contract_security "
+                           "iac_security subdomain_takeover kubernetes_cloud_security cicd_container_security nginx_security"),
+}
+SLICE_FROM = (2, 30, 30)  # the full-scan-loop version whose ledger slice takes a base lens's classes from LENS_REFERENCES
+# and an added lens's from its `lens-references.json` row: a STEP 1 that wrote no file, or one in another form, left every
+# lens loading nothing, and the slice gave each ledger sink to the least-loaded lens whatever its class
+
+
 def ledger_slice(target: Path) -> tuple[int, list[str], dict, dict]:
     """STEP 2a's ownership: every ledger sink a partition manifest lists goes to ONE lens of that partition. In a fixed order
-    (sink file, line, class) each goes to the lens, among the run's lenses whose `lens-references.json` entry loads
-    `<class>.md`, that holds the fewest of that partition's sinks so far, ties in `lens-references.json` order; a class no
-    lens of the run loads goes to the least-loaded lens of all. The same files give the same slices. Returns (rc, error
+    (sink file, line, class) each goes to the lens, among the run's lenses that load `<class>.md`, that holds the fewest
+    of that partition's sinks so far, ties in `lens-references.json` order; a class no lens of the run loads goes to the
+    least-loaded lens of all. A lens loads the files its `lens-references.json` row names; from SLICE_FROM a base lens
+    loads its LENS_REFERENCES row instead, whatever the file says. The same files give the same slices. Returns (rc, error
     lines, {(lens, p<n>): [(class, sink)]}, {key: [entry points the newest earlier report's records at that class and sink
     name]}); the ledger is the pre-write copy the plan's `started:` row names, else `project-memory.md` itself."""
     import json
@@ -2660,10 +2691,21 @@ def ledger_slice(target: Path) -> tuple[int, list[str], dict, dict]:
         refs = {}
     lens_row = lambda name: [m.group(0) for x in (row(plan, name) or "").split(",") for m in [re.match(r"[a-z][a-z-]*", x.strip())] if m and m.group(0) != "none"]
     plan_l = list(dict.fromkeys((lens_row("base lenses:") or BASE_LENSES) + lens_row("added lenses:")))
-    lenses = [x for x in refs if x in plan_l] + [x for x in plan_l if x not in refs]
-    if not lenses:
-        return 2, ["ledger slice: error — no lens list in the scan plan"], {}, {}
-    loads = {x: {Path(r).stem for r in (refs.get(x) or [])} for x in lenses}
+    if (wrapper_version(plan) or (0, 0, 0)) >= SLICE_FROM:
+        # a base lens loads its LENS_REFERENCES row, whatever the file says; an added lens its file row when that is a
+        # list of names, else nothing — a missing file, one in another form, or a row with another lens's classes no
+        # longer sends a ledger sink to a lens that does not load its class
+        rows_ = {k: v for k, v in refs.items() if isinstance(v, list)} if isinstance(refs, dict) else {}
+        lenses = [x for x in rows_ if x in plan_l] + [x for x in plan_l if x not in rows_]
+        if not lenses:
+            return 2, ["ledger slice: error — no lens list in the scan plan"], {}, {}
+        loads = {x: set(" ".join(LENS_REFERENCES[x]).split()) if x in LENS_REFERENCES
+                 else {Path(r).stem for r in rows_.get(x, []) if isinstance(r, str)} for x in lenses}
+    else:
+        lenses = [x for x in refs if x in plan_l] + [x for x in plan_l if x not in refs]
+        if not lenses:
+            return 2, ["ledger slice: error — no lens list in the scan plan"], {}, {}
+        loads = {x: {Path(r).stem for r in (refs.get(x) or [])} for x in lenses}
     # a file's partitions in partition order, each with the line range it holds there: a file over the cap is listed by
     # `<file>:<a>-<b>` ranges, so a sink maps to the partition whose range holds its line
     part_of: dict = {}
@@ -3748,6 +3790,108 @@ FIXED_FROM = (2, 30, 18)  # the full-scan-loop version whose item (24) reads, at
 # `fixed` by the memory write's `fixed` test: git lists its sink's file changed between the copy's commit and base-sha
 TEXT_FROM = (2, 30, 20)  # the full-scan-loop version whose item (40) reads a body block's Description against its
 # own worker record's: one word for word another record's, at another sink and never merged into the block, is borrowed
+NAMES_FROM = (2, 30, 31)  # the full-scan-loop version whose item (40) reads a body block's Description against the names its own
+# record's Description gives: a block keeping none of two or more of them no longer describes its record's finding
+RAISED_FROM = (2, 30, 31)  # the full-scan-loop version whose `risk:` line counts, besides the new Critical/High keys, the keys raised
+# to Critical/High (a key of the pre-write copy whose body record is rendered Critical or High where the newest earlier
+# report holding the key rendered it lower) and whose set carries a `severity changes` line
+DISPUTED_FROM = (2, 30, 32)  # the full-scan-loop version whose item (38) also counts the level a `DISPUTED` verdict lowers its
+# block: one, from its record's severity, `Low` to `Informational` (base skill's Step 6 table)
+EVFENCE_FROM = (2, 30, 32)  # the full-scan-loop version whose item (40) reads a body block's Evidence against its record's
+# fence and the files it cites: a fence quoting no line of either is a placeholder, a summary or a lone name
+EVSOFT_FROM = (2, 30, 32)  # the full-scan-loop version whose item (40) reads a body block's Evidence against its record's
+# fence: a fence holding none of that fence's lines, nor the `File:` sink's line, shows other code than its record does
+EVMASK_FROM = (2, 30, 32)  # the full-scan-loop version whose item (40) reads a body block's Evidence against the masks of its
+# record's fence: a line written out where the record masks a literal (`[REDACTED]`, `****`) shows what the record hid
+INFO_CARRY_FROM = (2, 30, 32)  # the full-scan-loop version whose item (26) reads a carried block's `[INFORMATIONAL]` severity
+# tag as `[INFO]`: the two name one severity, and a writer that spells it the other way copied the block
+EV_FIELD_RX = re.compile(r"^\**(?:Worker record|Entry point|CWE|File|Description|Impact|Flow|Judge|Adversarial|Remediation|References?|Also at|Carried)s?\**\s*:")
+EV_ELIDE_RX = re.compile(r"^(?:\.{3}|…|(?://|#|--|;)\s*(?:\.{3}|…).*|/\*\s*(?:\.{3}|…).*\*/|<!--\s*(?:\.{3}|…)\s*-->|\[\s*(?:\.{3}|…)\s*\])$")
+EV_LABEL_RX = re.compile(r"^(?:(?://|#|--|;|/\*|<!--)\s*(?:[A-Za-z][A-Za-z ]{0,20}:\s*)?`?[\w./+-]+\.[A-Za-z]\w*(?::\d+(?:[-–]\d+)?(?:,\s*\d+(?:[-–]\d+)?)*)?`?"
+                         r":?(?:\s+—\s+[\w ,.-]{0,40})?\s*(?:\*/|-->)?|`?[\w./+-]+\.[A-Za-z]\w*:\d+(?:[-–]\d+)?`?:?|`?[\w.-]+/[\w./+-]+\.[A-Za-z]\w*:`?)$")
+EV_MASK_RX = re.compile(r"\[REDACTED[^\]]*\]|\*{3,}|<redacted>|X{6,}|/\*[^*]*\b(?:redact\w*|masked|elided)\b[^*]*\*/|<[^<>]*\bredact\w*[^<>]*>", re.I)
+EV_MASK_TOK_RX = re.compile(f"({EV_MASK_RX.pattern})|\\[\\s*(?:\\.{{3}}|…)\\s*\\]|…|\\.{{3}}", re.I)  # a mask, or an elision inside a line
+EV_NUM_RX = re.compile(r"^\s*(?:L|line\s*)?\d+\s*(?:[:|]|\s{2,}|\t)\s?", re.I)
+EV_BARE_RX = re.compile(r"[\w$.:@#-]+")
+
+
+def ev_lines(text: str) -> tuple[list[str], list[str]] | None:
+    """A record's or block's Evidence field: every line of it (fence markers dropped) and its fenced lines, each with a
+    line-number prefix dropped and its whitespace collapsed — None without an `Evidence:` field. The field runs to the
+    next field label outside a fence, or a bolded one anywhere (a writer that wraps a record's several fences in one
+    leaves the fences unbalanced), or a heading outside a fence."""
+    ls_ = text.splitlines()
+    i_ = next((k_ for k_, l_ in enumerate(ls_) if re.match(r"^\**Evidence:?\**:?", l_)), None)
+    if i_ is None:
+        return None
+    all_, fen_, in_ = [], [], False
+    for l_ in ls_[i_ + 1:]:
+        if l_.strip().startswith(("```", "~~~")):
+            in_ = not in_
+            continue
+        if (not in_ and (EV_FIELD_RX.match(l_) or re.match(r"^#{1,3} ", l_))) or re.match(r"^\*\*[A-Z][A-Za-z ]{0,30}:\*\*", l_):
+            break
+        x_ = " ".join(EV_NUM_RX.sub("", l_, count=1).split())
+        if x_:
+            all_.append(x_)
+            if in_:
+                fen_.append(x_)
+    return all_, fen_
+
+
+def ev_skip(line: str) -> bool:
+    """An Evidence line that quotes no code: blank, an elision (`...`, `// …`) or a citation label (`// a/b.c:12`)."""
+    return not line or EV_ELIDE_RX.match(line) is not None or EV_LABEL_RX.match(line) is not None
+
+
+def ev_same(line: str, src: str, quoted_mask: bool = True) -> bool:
+    """An Evidence line is a source line: equal to it, a part of it that is more than a lone name, holding it whole, or it
+    with a secret literal masked in place (`[REDACTED]`, `****`) — the code around the mask kept; a line that is a quoted
+    mask and nothing else (`'[REDACTED]',`) is met only where quoted_mask allows (a record line, never any line of a file)."""
+    if not line or not src:
+        return False
+    if line == src or (len(src) >= 8 and src in line):
+        return True
+    if len(line) >= 4 and re.search(r"\w", line) and not EV_BARE_RX.fullmatch(line) and line in src:
+        return True
+    if not EV_MASK_RX.search(line):
+        return False
+    rest_ = EV_MASK_RX.sub("", line)
+    if not rest_.strip(" ,;=:{}[]()\"'") and not (quoted_mask and re.search(r"['\"`]", rest_)):
+        return False
+    return re.match("^" + ".*?".join(re.escape(x_).replace(r"\ ", r"\s*") for x_ in EV_MASK_RX.split(line)) + "$", src) is not None
+
+
+def ev_unmask(line: str, rec: str) -> bool:
+    """An Evidence line writes out what a record line masks: the record line holds a mask (`[REDACTED]`, `****`) with code
+    around it, and the Evidence line is that line with text, not a mask, in the mask's place — an elision in the record
+    line (`…`, `[…]`) read as any text. A line equal to the record's is the record's."""
+    if line == rec or len(rec) > 2000 or len(line) > 4000 or not EV_MASK_RX.search(rec):
+        return False
+    if len(EV_MASK_TOK_RX.sub("", rec).strip(" ,;=:{}[]()\"'`")) < 6:
+        return False  # a line that is a mask and little else fits too many lines
+    parts_, pos_, n_ = [], 0, 0
+    for m_ in EV_MASK_TOK_RX.finditer(rec):
+        parts_.append(re.escape(rec[pos_:m_.start()]).replace(r"\ ", r"\s*"))
+        parts_.append(f"(?P<m{n_}>.+?)" if m_.group(1) else ".*?")
+        n_ += 1 if m_.group(1) else 0
+        pos_ = m_.end()
+    parts_.append(re.escape(rec[pos_:]).replace(r"\ ", r"\s*"))
+    mm_ = re.match("^" + "".join(parts_) + "$", line)
+    return mm_ is not None and any(re.search(r"[A-Za-z0-9]", g_) and not EV_MASK_RX.fullmatch(g_.strip(" '\"`,;"))
+                                   for g_ in (mm_.group(f"m{k_}") for k_ in range(n_)))
+
+
+NAME_RX = re.compile(r"`[^`\n]{2,80}`|\b0x[0-9A-Fa-f]{2,}\b|\b[\w./-]+\.[A-Za-z]{1,5}:\d+\b|\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b"
+                     r"|\b[a-z]+[A-Z][A-Za-z0-9]+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+\b")
+
+
+def names_of(text: str) -> set:
+    """The names a Description gives — backticked spans, hex constants, `file:line`s, snake_case and camelCase words — as
+    item (40) compares a block's Description with its record's."""
+    return {x_.strip("`").strip() for x_ in NAME_RX.findall(text or "")} - {""}
+
+
 WDPROM_FROM = (2, 30, 19)  # the full-scan-loop version whose items (31) and (32) read a promoted row Step 6 withdrew: a
 # `withdrawn` row under its `promoted/<lens>/p<n>` id, one appendix line per such row, never a worker record's own row
 PROMOTED_ID = re.compile(r"(?i)^promoted/[a-z][a-z-]*(?:/p\d+)?$")
@@ -3831,6 +3975,48 @@ FOUND_LATE_FROM = (2, 30, 28)  # the full-scan-loop version whose item (21) coun
 # named swept clean, found none, and wrote 0 although files held their first ledger key that run — none in Hotspots
 CAP_FROM = (2, 30, 28)  # the full-scan-loop version whose attempt cap is five dispatch lines a pair, the earlier three
 ATTEMPT_CAP, ATTEMPT_CAP_OLD = 5, 3
+GROUP_CUT_FROM = (2, 30, 29)  # the full-scan-loop version whose supplementary cut also batches the `merged` rows of each
+# body row it cuts: a writer re-merged a group a review withdrew under one row, each supplementary batch judged only that
+# row, the next member came back with it withdrawn, and the last shipped `not reviewed` once both batches were spent
+
+
+def group_cut_on(plan: str) -> bool:
+    """The cut GROUP_CUT_FROM adds applies: a full-scan-loop plan at that version or later."""
+    wv = wrapper_version(plan)
+    return review_mode(plan) == "full" and bool(wv) and wv >= GROUP_CUT_FROM
+
+
+def review_group_rows(target: Path, cache: Path, plan: str, new: list, held: set) -> list:
+    """From GROUP_CUT_FROM: `new` (the supplementary cut's rows, as (row, seen severity)) with, after each, every `merged`
+    row of its VULN id — at its own record's severity, when adv= covers it, no batch line holds it yet, no earlier verdict
+    stands at its sink and class (returned to the body, such a row starts from that verdict, as any merge undone does), and
+    it is no record of the row's class above the row's own record (such a record raises the row's seen severity: withdrawn
+    by its review, it would take the row off its batch line) — so the rest of a group whose kept row a review withdraws
+    comes back to the body already judged."""
+    adv, recs, rows = review_adv(plan), review_records(cache), review_table(cache)
+    sd = review_standing(target, plan)
+    taken = set(held) | {review_identity(c[0], c[2], c[3], s, c[1]) for c, s in new}
+    out = []
+    for c, s in new:
+        out.append((c, s))
+        rc = review_record_of(c, recs)
+        own = REVIEW_SEV.get(rc[0] if rc else "", -1)
+        for m_ in rows:
+            if m_[4].lower() != "merged" or m_[6].upper() != c[6].upper():
+                continue
+            r_ = review_record_of(m_, recs)
+            if not r_ or r_[0] not in adv:
+                continue
+            if (canon(rel(re.sub(r"[`*]", "", m_[2]).strip())), re.sub(r"[`*]", "", m_[3]).strip()) in sd:
+                continue
+            if m_[3] == c[3] and REVIEW_SEV.get(r_[0], -1) > own:  # it raises the row's seen severity (review_scope)
+                continue
+            k_ = review_identity(m_[0], m_[2], m_[3], r_[0], m_[1])
+            if k_ in taken:
+                continue
+            taken.add(k_)
+            out.append((m_, r_[0]))
+    return out
 
 
 def attempt_cap(plan: str) -> int:
@@ -4072,7 +4258,7 @@ def review_write_batches(target: Path, cache: Path, plan: str, skills: Path, ext
     for bid, rows_ in zip(ids, cut):
         lines = []
         for i, (c, sev) in enumerate(rows_, 1):
-            start = c[5] if c[6].upper() in join else "—"
+            start = c[5] if c[6].upper() in join and c[4].lower() != "merged" else "—"  # a merged row's cell is `n/a`
             lines.append([f"{bid}.{i}", c[0], c[1], c[2], c[3], sev, start])
         by[bid] = lines; new_lines += lines
         (pd / f"review-{bid}.md").write_text(review_prompt_text(tpl, target, skills, bid, lines, review_skill(plan)))
@@ -4292,6 +4478,8 @@ def review_state(target: Path, cache: Path, plan: str, skills: Path, cut_supplem
             return "uncut", [], {"uncut": str(len(new))}
     if cut_supplementary and not owed:
         new = uncovered()
+        if new and group_cut_on(plan):  # from GROUP_CUT_FROM: each cut row's merged rows with it, judged as one group
+            new = review_group_rows(target, cache, plan, new, {review_identity(l[1], l[3], l[4], l[5], l[2]) for b in order for l in by[b]})
         if new and sum(1 for b in order if b.startswith("s")) < 2:  # one after part B, one after a repair
             lines_s, rc_s = review_write_batches(target, cache, plan, skills, extra=new)
             if rc_s:
@@ -4512,6 +4700,7 @@ def main() -> int:
     ap.add_argument("--step2a", action="store_true", help="STEP 3: print the ledger sink caller enumeration's entry points — per ledger sink and class, each table row's entry point `previously reported` or `newly traced` against the newest earlier report's records at that sink and class, matched by entry_same (a shared file name or plain word never decides), and each earlier entry point no row names `prior report only` — then `new entry points: <n>`, and exit")
     ap.add_argument("--needs-context", action="store_true", help="STEP 3: print every worker-file line outside a finding record that names a NEEDS CONTEXT judgement — `<lens>/p<n>:<line>`, its text, and the report's `needs context:` answer if it has one — the lines item (49) asks the writer to answer, and exit 0 (2 with no worker files)")
     ap.add_argument("--found-late", action="store_true", help="STEP 3: print the found-late count — the files holding a ledger key this run added, at a body, promoted or merged row's sink, and no row of the pre-write copy's ledger — and each file, marked when `## Hotspots` holds no row for it (0 printed; 2 no copy)")
+    ap.add_argument("--severity-changes", action="store_true", help="STEP 3: print the `risk:` line's two counts — the new Critical/High keys and the keys raised to Critical/High — then every body key whose final severity differs from the one the newest earlier report holding it gave, and exit (0; a report the plan names is read as it stands)")
     ap.add_argument("--ledger-start", action="store_true", help="STEP 1: print the `ledger rows at start:` row, counted in the pre-write copy the plan's `started:` row names, and exit (0 counted; 2 no copy, a plan past STEP 1, or a copy whose ledger rows differ in number from the memory's)")
     ap.add_argument("--review-batches", action="store_true", help="STEP 3 part A: cut the rows Step 6 judges into review batches — `reviews/batches.md` and one prompt per batch under `reviews/prompts/` — print `review batches: …`, and exit")
     ap.add_argument("--review-pending", nargs="?", const="", metavar="cut", help="STEP 3: print `review: inactive | no batches | owed <n> | uncut <n> | complete` and one `review pending: <prompt file> — <why>` line per batch still owed, and exit; `cut` also cuts the one supplementary batch of in-scope rows no batch holds")
@@ -4520,7 +4709,7 @@ def main() -> int:
     ap.add_argument("--review-gate", metavar="FILE", help="a review worker's check of its file before its last line: print `review gate: ok`, or each failure, and exit (0 ok, 1 not)")
     ap.add_argument("--review-not-run", nargs=2, metavar=("BATCH", "WHY"), help="STEP 3, the session: record a batch still owed after its third start as `review not run: <batch> — <why>` in the scan plan, and exit")
     args = ap.parse_args()
-    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "step2a", "ledger-slice", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check")
+    other_mode = next((f"--{n}" for n in ("contracts", "prompt", "paths", "roster", "gate", "ledger-start", "checks", "partitions", "duplicates", "merge-identity", "needs-context", "step2a", "ledger-slice", "overlaps", "review-batches", "review-pending", "review-gate", "review-not-run", "review-check", "severity-changes")
                        if getattr(args, n.replace("-", "_"), None) is not None and getattr(args, n.replace("-", "_"), None) is not False), None)  # `--roster 0` is a mode too
     if args.record and other_mode:
         sys.stderr.write(f"recorded: nothing — --record records a plain recheck set, and this run is {other_mode}\n")
@@ -7109,19 +7298,71 @@ def main() -> int:
     # carry a `risk:` appendix line and a `Risk:` header line; a report before that version is not required to and passes.
     wv_risk = wrapper_version(plan)
     risk_gated = bool(wv_risk) and wv_risk >= RISK_STABLE_FROM
+    # from 2.30.31 a key raised to Critical/High counts like a new one: a key of the pre-write copy whose body record is
+    # rendered Critical or High at its final severity where the newest earlier report holding the key rendered every block
+    # of it lower — one series raised many keys to High and its risk line read one new High. A key no earlier report holds
+    # has no earlier severity and is not counted here
+    raised_gated = bool(wv_risk) and wv_risk >= RAISED_FROM
+    sev_rank = lambda s_: {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}.get((s_ or "").upper(), 0 if (s_ or "").upper().startswith("INFO") else None)
+
+    def blk_key(b_: str):
+        f_ = file_of(b_)
+        h_ = re.search(r"—\s*`?([a-z][a-z0-9_]*)`?\s*\[(?:CONFIRMED|LIKELY)\]", b_.splitlines()[0]) if f_ else None
+        cls_ = h_.group(1) if h_ else (stem_of(b_) if f_ else "")
+        return corrected_key(cls_, f_) if cls_ else None
+    earlier_sev: dict = {}  # key -> (highest rank among its blocks, report) in the newest earlier report holding the key
+    for name_ in sorted(src_blocks, key=report_key, reverse=True):
+        got_: dict = {}
+        for sb in src_blocks[name_]:
+            k_, r_ = blk_key(sb), sev_rank((RECORD_RX.match(sb) or [None, None])[1])
+            if k_ and r_ is not None:
+                got_[k_] = max(got_.get(k_, -1), r_)
+        for k_, r_ in got_.items():
+            earlier_sev.setdefault(k_, (r_, name_))
+    now_sev: dict = {}
+    for c in body_rows:
+        r_ = sev_rank(_final_sev(c))
+        if r_ is not None:
+            k_ = corrected_key(c[3], c[2])
+            now_sev[k_] = max(now_sev.get(k_, -1), r_)
+    sev_name = {4: "Critical", 3: "High", 2: "Medium", 1: "Low", 0: "Info"}
+    sev_changed = sorted((k_, earlier_sev[k_][0], r_, earlier_sev[k_][1]) for k_, r_ in now_sev.items()
+                         if k_ in earlier_sev and not is_new(k_) and earlier_sev[k_][0] != r_)
+    raised = [x_ for x_ in sev_changed if x_[2] >= 3 > x_[1]]
+    if args.severity_changes:
+        print(f"risk: new crit/high {new_crit_high} | raised to crit/high {len(raised)} — the two counts the `risk:` line states")
+        print(f"severity changes: {sum(1 for x_ in sev_changed if x_[2] > x_[1])} up | {sum(1 for x_ in sev_changed if x_[2] < x_[1])} down"
+              f" of {sum(1 for k_ in now_sev if k_ in earlier_sev and not is_new(k_))} body keys an earlier report holds")
+        for k_, a_, b_, n_ in sev_changed:
+            print(f"severity change: {k_} — {sev_name[a_]} in {n_} → {sev_name[b_]}" + (" (raised to crit/high)" if b_ >= 3 > a_ else ""))
+        return 0
     risk_streaks = re.findall(r"^run .*risk-stable-streak=(\d+)", memory, re.M)
     prev_risk = int(risk_streaks[-2]) if len(risk_streaks) >= 2 else 0  # a previous run line without the field reads as 0
-    risk_derived = prev_risk + 1 if (new_crit_high == 0 and not not_run_pairs) else 0
+    risk_derived = prev_risk + 1 if (new_crit_high == 0 and not (raised_gated and raised) and not not_run_pairs) else 0
     rep_risk = ints(r"^risk: .*risk-stable-streak (\d+)", appendix)
     rep_nch = ints(r"^risk: new crit/high (\d+)", appendix)
     header_risk = row(report, "Risk:") or ""
     header_risk_ok = bool(rep_risk) and header_risk.startswith(f"streak {rep_risk[0]} — ") and (("risk-stable" in header_risk and "not risk-stable" not in header_risk) == (risk_derived >= 2))
+    rep_raised = ints(r"^risk: .*\| raised to crit/high (\d+)", appendix)
     risk_ok = (bool(rep_risk) and rep_risk[0] == risk_derived and bool(rep_nch) and rep_nch[0] == new_crit_high
-               and new_crit_high <= new_keys and sev_unknown == 0 and header_risk_ok)
+               and new_crit_high <= new_keys and sev_unknown == 0 and header_risk_ok
+               and (not raised_gated or (bool(rep_raised) and rep_raised[0] == len(raised))))
+    # from 2.30.31 the memory's new run line states the same streak: the base skill's run-line rule counts new keys alone,
+    # and a run line written by it would hand the next run a streak this rule did not derive
+    run_risk_now = int(risk_streaks[-1]) if risk_streaks else None
+    if raised_gated and run_risk_now is not None and run_risk_now != risk_derived:  # a run line, where the memory holds one
+        risk_ok = False
     if risk_gated:
-        emit("risk-stable streak", f"{risk_derived} (previous run line {prev_risk}, new crit/high {new_crit_high} of new keys {new_keys}, body rows with no block {sev_unknown}, worker not run {len(not_run_pairs)}) | header {'consistent' if header_risk_ok else 'INCONSISTENT'}",
-             str(rep_risk[0]) if rep_risk else "absent", risk_ok,
-             "the `risk:` appendix line reads `new crit/high <n> | risk-stable-streak <n> | <risk-stable|not risk-stable>` and the header a `Risk: streak <n> — <risk-stable|not risk-stable>` line, `new crit/high` this run's new Critical/High keys, the streak the previous run line's risk-stable-streak + 1 when new crit/high is 0 and no worker was not run, else 0, and risk-stable at streak 2 or more")
+        if raised_gated:
+            ex_r = ", ".join(f"`{k_}`" for k_, _, _, _ in raised[:3]) + (" …" if len(raised) > 3 else "")
+            emit("risk-stable streak", f"{risk_derived} (previous run line {prev_risk}, new crit/high {new_crit_high} of new keys {new_keys}, raised to crit/high {len(raised)}{' — ' + ex_r if raised else ''}, body rows with no block {sev_unknown}, worker not run {len(not_run_pairs)}) | header {'consistent' if header_risk_ok else 'INCONSISTENT'} | run line {run_risk_now if run_risk_now is not None else 'absent'}",
+                 (f"{rep_risk[0]}" + (f", raised {rep_raised[0]}" if rep_raised else ", raised absent")) if rep_risk else "absent", risk_ok,
+                 "the `risk:` appendix line reads `new crit/high <n> | raised to crit/high <u> | risk-stable-streak <s> | <risk-stable|not risk-stable>` and the header a `Risk: streak <s> — <risk-stable|not risk-stable>` line — `n` and `u` as `python3 <this skill's directory>/recheck.py --severity-changes` prints them, the streak the previous run line's risk-stable-streak + 1 when both are 0 and no worker was not run, else 0, and risk-stable at streak 2 or more; the memory's new run line `risk-stable-streak=` the same streak")
+            emit("severity changes", f"{sum(1 for x_ in sev_changed if x_[2] > x_[1])} up | {sum(1 for x_ in sev_changed if x_[2] < x_[1])} down of {sum(1 for k_ in now_sev if k_ in earlier_sev and not is_new(k_))} body keys an earlier report holds — `--severity-changes` lists them", None, True)
+        else:
+            emit("risk-stable streak", f"{risk_derived} (previous run line {prev_risk}, new crit/high {new_crit_high} of new keys {new_keys}, body rows with no block {sev_unknown}, worker not run {len(not_run_pairs)}) | header {'consistent' if header_risk_ok else 'INCONSISTENT'}",
+                 str(rep_risk[0]) if rep_risk else "absent", risk_ok,
+                 "the `risk:` appendix line reads `new crit/high <n> | risk-stable-streak <n> | <risk-stable|not risk-stable>` and the header a `Risk: streak <n> — <risk-stable|not risk-stable>` line, `new crit/high` this run's new Critical/High keys, the streak the previous run line's risk-stable-streak + 1 when new crit/high is 0 and no worker was not run, else 0, and risk-stable at streak 2 or more")
     else:
         emit("risk-stable streak", f"not required (wrapper {'.'.join(map(str, wv_risk)) if wv_risk else 'absent'} before {'.'.join(map(str, RISK_STABLE_FROM))})", None, True)
 
@@ -7504,6 +7745,9 @@ def main() -> int:
             return bool(re.fullmatch(r"[0-9a-f]{7,64}", a_) and re.fullmatch(r"[0-9a-f]{7,64}", b_)) and (a_.startswith(b_) or b_.startswith(a_))
         src26 = {name_: bl_ for name_, bl_ in src_blocks.items() if at_this_commit(report_sha(name_))}
 
+        wv26i = wrapper_version(plan)
+        info26 = bool(wv26i) and wv26i >= INFO_CARRY_FROM
+
         def carry_norm(b):
             out = []
             for i, l in enumerate(b.split("\n## ", 1)[0].strip().splitlines()):
@@ -7513,6 +7757,8 @@ def main() -> int:
                 if i == 0:
                     s = re.sub(r"^#+ ", "", s)
                     s = re.sub(VULN_ID, "VULN-#", s, count=1)
+                    if info26:  # from INFO_CARRY_FROM: `[INFORMATIONAL]` and `[INFO]` name one severity
+                        s = re.sub(r"^(\**)\[INFO[A-Z]*\]", r"\1[INFO]", s, count=1, flags=re.I)
                 bare = s.lstrip("*")
                 if bare.startswith("Worker record:") or bare.startswith("Carried: confirmed "):
                     continue
@@ -7867,7 +8113,9 @@ def main() -> int:
                 fp_keys.add(corrected_key(m_p.group(1), m_p.group(2)))
         outcome, bad47 = {}, []
         for k_ in sorted(live47):
-            n_src = len(key_candidates(k_)[1])
+            # the key's source blocks as item (26) reads them: a key the newest report holding it names only on another
+            # block's `Also at:` line has none of its own, so no older per-line block is counted for it
+            n_src = 0 if k_ in cover26 else len(key_candidates(k_)[1])
             r_, c_ = ref_at.get(k_, 0), car_at.get(k_, 0)
             if not n_src:
                 outcome[k_] = "no source" if not (r_ or c_) else None
@@ -7957,12 +8205,15 @@ def main() -> int:
     adv_words = re.findall(r"\b(critical|high|medium|low|info\w*)\b", adv_txt, re.I)  # `critical, high`, `default (critical,high,medium)`
     adv_set = set() if (re.match(r"^(none|off|skipped?)\b", adv_txt, re.I) or not adv_words) else {sev_key(a_) for a_ in adv_words}
     rec_sev_by: dict[str, list] = {}  # `<lens>/p<n>/<VULN id>` -> [(severity, first File: sink)] of its records
+    rec_judge38: dict[str, str] = {}  # `<lens>/p<n>/<VULN id>` -> its first record's `Judge:` line (item 38's DISPUTED reading)
     for p_, t_ in worker_text.items():
         m_f = re.match(r"deep-([a-z][a-z-]*)-(p\d+)-results\.md$", Path(p_).name)
         for b_ in (re.split(r"\n(?=(?:#+ )?\[(?i:CRITICAL|HIGH|MEDIUM|LOW|INFO[A-Z]*|CONFIRMED|LIKELY)\] VULN-)", t_) if m_f else []):
             h_ = RECORD_RX.match(b_)
             if h_:
                 rec_sev_by.setdefault(f"{m_f.group(1)}/{m_f.group(2)}/{h_.group(2)}".upper(), []).append((sev_key(h_.group(1)), rc_read(b_)[0]))
+                jr_ = re.search(r"^\**Judge:\**\s*(.*)$", b_, re.M)
+                rec_judge38.setdefault(f"{m_f.group(1)}/{m_f.group(2)}/{h_.group(2)}".upper(), re.sub(r"[`*]", "", jr_.group(1)) if jr_ else "")
     def row_sev(c_):
         """The severity of the record a row stands for — under a repeated id, the record at the row's own sink."""
         recs_ = rec_sev_by.get(cell_id(c_).upper()) or []
@@ -7976,6 +8227,8 @@ def main() -> int:
     wv_lv = wrapper_version(plan)
     level_on = bool(wv_lv) and wv_lv >= LEVEL_FROM
     lv_under, lv_over, lv_floor = [], [], []
+    disp_on = bool(wv_lv) and wv_lv >= DISPUTED_FROM
+    dp_under, dp_over = [], []
     void38 = bool(wv_lv) and wv_lv >= REVIEW21_FROM
     lv_void, lv_void_over = [], []
     for c in table_rows:
@@ -8046,6 +8299,25 @@ def main() -> int:
             elif (r1_ > want_ and rf_ not in LEVEL_FLOOR_REFS and not void_
                   and not re.search(r"\breference:|UNCERTAIN cap:", jl_, re.I) and not re.search(r"\breference:", al_, re.I)):
                 lv_under.append(f"`{c[6]}` [{bt_}] from a [{rs_}] record under `{cell_[:40]}`")
+        # from DISPUTED_FROM: a `DISPUTED — …` cell lowers its block one level from its record's severity — `Low` to
+        # `Informational`, `Informational` staying — never more, and none where the record's `UNCERTAIN cap:` already
+        # reflects the doubt (base skill's Step 6 table). Read only where nothing else sets the level: no carried verdict, no
+        # merge raising the record, no void its `Adversarial:` line states (a void raises the record — item (38)'s void
+        # reading), no `reference:` rating or `UNCERTAIN cap:` on its `Judge:` line or `reference:` on its
+        # `Adversarial:` line — nor on the record's own `Judge:` line, the line the base skill names, which a writer may
+        # have re-worded in the block — no class reference's floor
+        if disp_on and bt_ and c[6].upper() not in join_ids and rs_ == row_sev(c) and re.match(r"^DISPUTED\s*—", cell_, re.I):
+            jd_ = re.search(r"^\**Judge:\**\s*(.*)$", b_, re.M)
+            jd_ = (re.sub(r"[`*]", "", jd_.group(1)) if jd_ else "") + " " + rec_judge38.get(cell_id(c).upper(), "")
+            ad_ = re.sub(r"[`*]", "", adversarial(b_) or "")
+            rd_ = re.search(r"^\**References?:\**\s*(.*)$", b_, re.M)
+            rd_ = Path(re.sub(r"[`*]", "", rd_.group(1)).split()[0]).name if rd_ and rd_.group(1).strip() else ""
+            want_ = max(0, SEV_RANK.get(rs_, 0) - 1)
+            if SEV_RANK.get(bt_, 0) < want_:
+                dp_over.append(f"`{c[6]}` [{rs_}] → [{bt_}] under `{cell_[:30]}`")
+            elif (SEV_RANK.get(bt_, 0) > want_ and rd_ not in LEVEL_FLOOR_REFS and not re.search(r"\bvoid(?:s|ed)?\b", ad_, re.I)
+                  and not re.search(r"\breference:|UNCERTAIN cap:", jd_, re.I) and not re.search(r"\breference:", ad_, re.I)):
+                dp_under.append(f"`{c[6]}` [{bt_}] from a [{rs_}] record under `{cell_[:40]}`")
     fix38 = []
     if vs_in or vs_out:
         fix38.append(f"a body row's verdict follows its worker record's severity — the severity Step 6 saw, not the block's: in `adv={adv_txt}` a Step 6 verdict in its form (`STANDING`, `STANDING — downgrade voided: <named thing> is hop <n> of the Flow` (or `… is never a trigger (<which>)`, `… does not hold (<file:line>)`), `DOWNGRADED — <privileged position | non-default configuration | chained prerequisite>: <named thing>`, `DISPUTED — <the concrete thing the doubt is about>: <the property in doubt>`; the rationale belongs to the block's line, not the cell), outside it `not run`, its block's line `Adversarial: not run (severity outside adv=)`; a record Step 6 disputed or downgraded below `adv=` keeps that verdict: {', '.join((vs_in + vs_out)[:4])}{' …' if len(vs_in) + len(vs_out) > 4 else ''}")
@@ -8063,10 +8335,15 @@ def main() -> int:
         fix38.append(f"a void raises its block at most one level for each trigger the record's `Judge:` line names: {', '.join(lv_void_over[:3])}{' …' if len(lv_void_over) > 3 else ''}")
     if lv_floor:
         fix38.append(f"the non-default configuration never takes a record below `Low` — counted after the other triggers, it lowers only a record they leave above `Low`: {', '.join(lv_floor[:3])}{' …' if len(lv_floor) > 3 else ''}")
+    if dp_under:
+        fix38.append(f"a `DISPUTED` verdict lowers its block one level from its record's severity — `Low` to `Informational`, `Informational` staying — unless the record's `UNCERTAIN cap:` already reflects the doubt; the block, its section and the histogram move with it: {', '.join(dp_under[:3])}{' …' if len(dp_under) > 3 else ''}")
+    if dp_over:
+        fix38.append(f"a `DISPUTED` verdict lowers its block one level from its record's severity, never more: {', '.join(dp_over[:3])}{' …' if len(dp_over) > 3 else ''}")
     lv_txt = f" | downgrades not lowering their block a level per trigger {len(lv_under)} | lowered more {len(lv_over)} | non-default configuration below Low {len(lv_floor)}" if level_on else ""
     lv_txt += f" | voided downgrades not raising their block {len(lv_void)} | raised more {len(lv_void_over)}" if void38 else ""
+    lv_txt += f" | disputes not lowering their block a level {len(dp_under)} | lowered more {len(dp_over)}" if disp_on else ""
     emit("verdict scope", f"adv={adv_txt} | {vs_n} body rows read against their record's severity | in adv= without a Step 6 verdict in its form {len(vs_in)} | outside adv= with one {len(vs_out)} | below their record's severity with no DOWNGRADED or DISPUTED verdict {len(vs_low)} | merged, withdrawn or unverifiable rows not n/a {len(vs_na)}" + lv_txt,
-         None, not (vs_in or vs_out or vs_low or vs_na or lv_under or lv_over or lv_floor or lv_void or lv_void_over), "; ".join(fix38) or None)
+         None, not (vs_in or vs_out or vs_low or vs_na or lv_under or lv_over or lv_floor or lv_void or lv_void_over or dp_under or dp_over), "; ".join(fix38) or None)
 
     # 39. section placement — a record stands under the heading of its own severity tag, and no Finding Format record stands
     # outside the five severity sections and the Unverifiable section: one report held [MEDIUM] records under
@@ -8111,11 +8388,52 @@ def main() -> int:
     wv40t = wrapper_version(plan)
     text40 = bool(wv40t) and wv40t >= TEXT_FROM
     lay_d = []
+    # from 2.30.31: a body block's Description keeps a name its record's Description gives. A writer once rendered blocks
+    # whose Descriptions named none of their records' functions, constants or settings — each record's finding retold in
+    # general words — and no item read it, since the text was no other record's. A block whose record's Description gives
+    # two names or more, none of them in the block's Description (backticks aside) nor in that of a record merged into the
+    # block, describes no finding a reader can find
+    names40 = bool(wv40t) and wv40t >= NAMES_FROM
+    lay_m = []
     desc40 = lambda s_: re.sub(r"[\W_]+", " ", s_).strip().lower()
+    # from 2.30.32: a body block's Evidence is its own record's. A writer once put a placeholder sentence, an empty fence or
+    # a lone name in a fence where its record showed code, or swapped its record's lines for other lines of the file or
+    # cut them to a declaration, and no item read the text, only the cited line numbers. Read only where the record holds
+    # a fence (a writer cannot copy what its record lacks): a fence quoting no line of its record's fence, of a record
+    # merged into the block or of a file the block cites (labels, elisions and line-number prefixes aside, a secret literal
+    # masked in place still its line) is a placeholder — `lay_v`; one quoting lines of the files but none of those fences
+    # and not the `File:` sink's line shows other code than its record — `lay_s`. A block is counted under one of the two
+    evf40 = bool(wv40t) and wv40t >= EVFENCE_FROM
+    evs40 = bool(wv40t) and wv40t >= EVSOFT_FROM
+    evk40 = bool(wv40t) and wv40t >= EVMASK_FROM
+    lay_v, lay_s, lay_k, ev40rec, src40 = [], [], [], {}, {}
+    merged40 = {}
+    if evf40 or evs40 or evk40:
+        for m_r in table_rows:
+            if m_r[4].lower() == "merged":
+                merged40.setdefault(m_r[6].upper(), set()).add(lay_norm(m_r[0]).upper())
 
-    def field40(text_: str, name_: str) -> str:
+    def src_lines40(p_: str) -> tuple[list[str], set[str]] | None:
+        """A file of the target as Evidence is read against it — its lines with whitespace collapsed, and their set;
+        None for a path that names no readable file under the target (not judged)."""
+        q_ = rel(p_)
+        if q_ not in src40:
+            v_ = None
+            norm_ = os.path.normpath(q_) if q_ else ""
+            if norm_ and not os.path.isabs(norm_) and norm_ != ".." and not norm_.startswith(".." + os.sep):
+                try:
+                    f_ = target / norm_
+                    if f_.is_file():
+                        ls_ = [" ".join(l_.split()) for l_ in f_.read_text(errors="replace").splitlines()]
+                        v_ = (ls_, set(ls_))
+                except OSError:
+                    v_ = None
+            src40[q_] = v_
+        return src40[q_]
+
+    def field40(text_: str, name_: str, raw_: bool = False) -> str:
         """A field's text — its label line, then the lines up to the next field label, heading or fence — outside fenced
-        code, normalized to its words."""
+        code, normalized to its words (as written with raw_)."""
         out_, on_, fence_ = [], False, False
         for l_ in text_.splitlines()[1:]:
             if l_.strip().startswith(("```", "~~~")):
@@ -8139,7 +8457,7 @@ def main() -> int:
                 continue
             if on_:
                 out_.append(l_)
-        return desc40(" ".join(out_))
+        return " ".join(out_) if raw_ else desc40(" ".join(out_))
 
     sink40 = lambda text_: (lambda m_: canon(rel(m_.group(1))) if m_ else None)(
         re.search(r"^\s*(?:[-*+]\s+)?\**File:\**\s*`?([^`\s|]+:\d+(?:-\d+)?)", text_, re.M))
@@ -8159,7 +8477,10 @@ def main() -> int:
                 k_ = f"{m_w.group(1)}/{m_w.group(2)}/{r_id}".upper()
                 if k_ in rec40:
                     continue  # a record id written twice in one file: the first, as the other readers take it
-                rec40[k_] = (f"{m_w.group(1)}/{m_w.group(2)}/{r_id}", field40(r_txt, "Description"), sink40(r_txt))
+                rec40[k_] = (f"{m_w.group(1)}/{m_w.group(2)}/{r_id}", field40(r_txt, "Description"), sink40(r_txt), field40(r_txt, "Description", True))
+                if evf40 or evs40 or evk40:
+                    ev_r = ev_lines(r_txt)
+                    ev40rec[k_] = [y_ for y_ in (ev_r[1] if ev_r else []) if not ev_skip(y_)]
                 if len(rec40[k_][1].split()) >= 5:
                     by_desc40.setdefault(rec40[k_][1], []).append(k_)
     for b in blocks:
@@ -8210,6 +8531,42 @@ def main() -> int:
                 if from40 and not any(key40.get(lay_norm(c[0]).upper(), set()) & key40.get(k_, set()) for k_ in from40):
                     lay_d.append(f"`{bid_}` reads the Description of `{rec40[from40[0]][0]}` (`{rec40[from40[0]][2] or 'no File line'}`)"
                                  f" where its record is `{own40[0]}` (`{own40[2] or 'no File line'}`)")
+                elif names40:
+                    nm40 = names_of(own40[3])
+                    if len(nm40) >= 2:
+                        bt40 = field40(b, "Description", True).replace("`", "")
+                        pn40 = set().union(*(names_of(rec40[k_][3]) for k_ in part40 if k_ in rec40)) if part40 else set()
+                        if not any(n_ in bt40 for n_ in nm40 | pn40):
+                            lay_m.append(f"`{bid_}`'s Description names none of " + ", ".join(f"`{n_}`" for n_ in sorted(nm40)[:4])
+                                         + (" …" if len(nm40) > 4 else "") + f" that its record `{own40[0]}` names")
+        ev40 = ev_lines(b) if own40 and (evf40 or evs40 or evk40) else None
+        rfs40 = [y_ for k_ in [lay_norm(c[0]).upper()] + sorted(merged40.get(bid_.upper(), ())) for y_ in ev40rec.get(k_, [])] if ev40 is not None else []
+        if rfs40:
+            body40 = [x_ for x_ in ev40[0] if not ev_skip(x_)]
+            pool40, sinkl40 = [], None
+            for paths_, a_, _b, where_, _s in cited_locations(b):
+                for p_ in paths_:
+                    sl_ = src_lines40(p_)
+                    if sl_ is not None:
+                        pool40.append(sl_)
+                        if where_ == "sink" and sinkl40 is None and 0 < a_ <= len(sl_[0]):
+                            sinkl40 = sl_[0][a_ - 1]
+                        break
+            from_rec40 = lambda x_: any(ev_same(x_, y_) for y_ in rfs40)
+            from_src40 = lambda x_: any(x_ in s_[1] for s_ in pool40) or any(ev_same(x_, y_, False) for s_ in pool40 for y_ in s_[0])
+            ph40 = not any(from_rec40(x_) or from_src40(x_) for x_ in body40)
+            other40 = (not any(from_rec40(x_) for x_ in body40)
+                       and not (sinkl40 and len(sinkl40) > 3 and any(ev_same(x_, sinkl40, False) for x_ in ev40[0])))
+            shown40 = ev40[0][0][:60].replace("`", "'") if ev40[0] else "an empty fence"
+            if evf40 and ph40:
+                lay_v.append(f"`{bid_}`'s Evidence reads `{shown40}` — no line of its record `{lay_norm(c[0])}`'s fence nor of a file it cites")
+            elif evs40 and other40:
+                lay_s.append(f"`{bid_}`'s Evidence reads `{shown40}` — none of its record `{lay_norm(c[0])}`'s fence lines nor its `File:` line")
+            # judged on its own, before any acceptance: a written-out line is a line of the file, the sink's line most often
+            mk40 = [y_ for y_ in rfs40 if EV_MASK_RX.search(y_)] if evk40 else []
+            um40 = next((y_ for x_ in ev40[0] if x_ not in rfs40 for y_ in mk40 if ev_unmask(x_, y_)), None) if mk40 else None
+            if um40:
+                lay_k.append(f"`{bid_}`'s Evidence writes out what its record `{lay_norm(c[0])}`'s line `{um40[:60].replace('`', chr(39))}` masks")
         ep_form = lambda s_: re.sub(r"\s+[|/—–-]\s+", " ", lay_norm(s_))  # ` | `, ` / `, ` — ` between the site and its name are one form
         if "Entry point" in vals and ep_form(vals["Entry point"]) != ep_form(c[1]):
             lay_e.append(f"`{bid_}` reads `{vals['Entry point'][:50]}` where its row's cell is `{c[1][:50]}`")
@@ -8245,17 +8602,24 @@ def main() -> int:
                              + " against the sinks its record and the records of its class merged into it name")
             if bad_al_:
                 lay_x.append(f"`{bid_}`: " + "; ".join(bad_al_[:2]))
-    lay_bad = {x_ for lst_ in (lay_o, lay_f, lay_w, lay_e, lay_a, lay_x, lay_c, lay_d) for x_ in (s_.split("`")[1] for s_ in lst_)}
+    lay_bad = {x_ for lst_ in (lay_o, lay_f, lay_w, lay_e, lay_a, lay_x, lay_c, lay_d, lay_m, lay_v, lay_s, lay_k) for x_ in (s_.split("`")[1] for s_ in lst_)}
     # the one repair rewrites every block so read, so the fix text names them all (two shown in full), up to 40 ids
     lay_d_show = lay_d if len(lay_d) <= 3 else lay_d[:2] + [f"the {len(lay_d)} blocks so read: " + ", ".join(f"`{s_.split('`')[1]}`" for s_ in lay_d[:40]) + (" …" if len(lay_d) > 40 else "")]
+    lay_m_show = lay_m if len(lay_m) <= 3 else lay_m[:2] + [f"the {len(lay_m)} blocks so read: " + ", ".join(f"`{s_.split('`')[1]}`" for s_ in lay_m[:40]) + (" …" if len(lay_m) > 40 else "")]
+    lay_v_show = lay_v if len(lay_v) <= 3 else lay_v[:2] + [f"the {len(lay_v)} blocks so read: " + ", ".join(f"`{s_.split('`')[1]}`" for s_ in lay_v[:40]) + (" …" if len(lay_v) > 40 else "")]
+    lay_s_show = lay_s if len(lay_s) <= 3 else lay_s[:2] + [f"the {len(lay_s)} blocks so read: " + ", ".join(f"`{s_.split('`')[1]}`" for s_ in lay_s[:40]) + (" …" if len(lay_s) > 40 else "")]
     fix40 = [f"{what_}: {', '.join(lst_[:3])}{' …' if len(lst_) > 3 else ''}" for what_, lst_ in (
         ("the fields in STEP 3's order — Worker record, Entry point, CWE, File, Description, Impact, Flow, Evidence, Judge, Adversarial, Remediation, Reference — with no other line between them", lay_o),
         ("Evidence as a fenced code block", lay_f), ("`Worker record:` the row's worker record id", lay_w), ("`Entry point:` the row's entry-point cell", lay_e),
         ("the heading's class the row's class cell — the class's reference stem, never a title or a display name", lay_c),
         ("each block's CWE, Description, Impact, Flow and Evidence its own worker record's — the record its `Worker record:` line names — never another record's: rewrite the block from its record", lay_d_show),
+        ("each block's Description its record's, keeping the names the record's Description gives — functions, constants, settings, routes, `file:line`s — never the finding retold in general words: rewrite the Description from its record", lay_m_show),
+        ("each block's Evidence the code its own record's Evidence fence shows, its lines as the record writes them — never a placeholder sentence, a summary, a lone name or an empty fence; a secret literal stays masked in place as the record masks it (`AKIA****WXYZ`), the code around it kept, never written out: copy the Evidence from its record", lay_v_show),
+        ("each block's Evidence its own record's — lines of the record's Evidence fence, or the `File:` sink's line — never other lines of the file in their place, a line cut to a declaration, or another record's lines: copy the Evidence from its record, its masks kept", lay_s_show),
+        ("each block's Evidence keeps every mask its record's Evidence holds — a literal the record writes as `[REDACTED]` or `****` stays so in the block, even where the block quotes the `File:` line, never written out from the source: copy the line from its record", lay_k),
         ("the `Adversarial:` line the row's verdict cell, then ` — ` and the one-sentence rationale, never omitted — `Adversarial: not run (severity outside adv=)` for a `not run` row", lay_a),
         ("the record's `Also at:` line after `Reference:`, its sinks as the record and the records of its class merged into it name them, one `<path>:<line>` each — no range, a file of the target, a sink the record writes short as the one file it names", lay_x)) if lst_]
-    emit("block layout", f"{lay_n - len(lay_bad)} of {lay_n} body and promoted blocks in the one layout | fields out of order, missing or with a line between {len(lay_o)} | Evidence not fenced {len(lay_f)} | Worker record not the row's {len(lay_w)} | Entry point not the row's {len(lay_e)} | Adversarial not the cell and a rationale {len(lay_a)}" + (f" | Also at not the record's {len(lay_x)}" if lay_x else "") + (f" | heading class not the row's {len(lay_c)}" if lay_c else "") + (f" | Description another record's {len(lay_d)}" if lay_d else ""),
+    emit("block layout", f"{lay_n - len(lay_bad)} of {lay_n} body and promoted blocks in the one layout | fields out of order, missing or with a line between {len(lay_o)} | Evidence not fenced {len(lay_f)} | Worker record not the row's {len(lay_w)} | Entry point not the row's {len(lay_e)} | Adversarial not the cell and a rationale {len(lay_a)}" + (f" | Also at not the record's {len(lay_x)}" if lay_x else "") + (f" | heading class not the row's {len(lay_c)}" if lay_c else "") + (f" | Description another record's {len(lay_d)}" if lay_d else "") + (f" | Description naming none of its record's names {len(lay_m)}" if lay_m else "") + (f" | Evidence quoting no line of its record or source {len(lay_v)}" if lay_v else "") + (f" | Evidence holding none of its record's lines {len(lay_s)}" if lay_s else "") + (f" | Evidence writing out its record's masks {len(lay_k)}" if lay_k else ""),
          None, not lay_bad, ("every block is rendered from its row in the one layout — " + "; ".join(fix40)) if fix40 else None)
 
     # 41. appendix table — the appendix copies `disposition-table.md` in full, every row as the file holds it: three

@@ -5,7 +5,7 @@ description: >
   "llm-sast-scanner-full-scan-loop <dir> [adv=critical,high,medium] [new-scan]" where <dir> is the target
   repository/directory path; if <dir> is omitted it defaults to the current working directory.
 metadata:
-  version: "2.30.28"
+  version: "2.30.32"
   domain: application-security
   wraps: llm-sast-scanner-convergence-loop
 ---
@@ -944,7 +944,10 @@ found-late count recomputed as `--found-late` prints it, against the maturity li
 history rewritten; (21b) `risk-stable streak` — derived like item (21) but severity-gated and separate: the previous run
 line's `risk-stable-streak` plus one when `new crit/high` (the new keys whose body record is Critical/High at its final
 post-Step-6 severity) is 0 and no `worker not run:` line stands, else 0, against the appendix `risk:` line and the
-header's `Risk:` line that must repeat it — checked only for a report of a wrapper 2.28.0 or later; (22) `continuity join` — the
+header's `Risk:` line that must repeat it — checked only for a report of a wrapper 2.28.0 or later; from 2.30.31 the
+line's `raised to crit/high` count as well, recomputed as `--severity-changes` prints it and required 0 with `new
+crit/high` for the streak to grow, the memory's new run line's `risk-stable-streak=` the same streak, and beside the item a `severity changes` line, never a mismatch, counting the body
+keys whose final severity moved up or down against the newest earlier report holding each; (22) `continuity join` — the
 scan-plan's `continuity join: <n> rows carry a previous verdict` line and the ids `continuity-join.md` lists against the
 rows the join yields, the sum of carried, voided and bare, with `n` equal to the ids listed and `listed rows bare <x>` — listed rows whose block's
 `Adversarial:` line is a bare `STANDING` — required to be 0; a join whose ids are absent — from `continuity-join.md` or, in an earlier form, its line — is a count nobody can walk, and
@@ -978,7 +981,7 @@ held by that record's row; a key the newest report names only on an `Also at:` l
 One missing check's other lines paragraph reads it), a `refuted` row aside, hold in the newest earlier report holding a block of the key that is a source, less the key's `refuted` rows — a block citing a line past the end of a file of the target, or held by a report whose `Base SHA:` does not name the scan-plan's `base-sha`, being no source, and `sources citing past the end <p>` counting the past-end blocks of those keys passed over, from the newest report of this commit holding a key down to and including its source, or in all of them at this commit when it has none — `s` the count of such keys no earlier report holds in a block that is a source (recomputed from the reports), every carried row has its block, every block's `Carried:` line carries the row's
 `last-verified` cell as the copy holds it and the scan-plan's `base-sha` and names the newest earlier report that holds a block with the same sink whose reference stem is the row's class, whose verdict honours the key's standing downgrade and that is a source, the block's
 other lines match one of that report's blocks of the key word for word (heading id, `Worker record:` and `Carried:` lines
-aside, whitespace collapsed) with no source block copied twice, and every carried row's ledger line is the copy's line
+aside, whitespace collapsed, and from 2.30.32 an `[INFORMATIONAL]` severity tag read as `[INFO]`) with no source block copied twice, and every carried row's ledger line is the copy's line
 unchanged, its sink cell read by first line (a lone range row rewritten as `Dockerfile:45` with every other cell intact is the
 same row) — or, for a key the copy held as range twins or under a title-form class STEP X corrected, the one row the merge
 or correction left, its sha, `last-verified` and status cells one copy row's and its brief holding every copy row's brief
@@ -1047,7 +1050,8 @@ record's severity — a group block's, its highest line — carries the `DOWNGRA
 lowers its block one level for each trigger it names that the record's `Judge:` line does not name as `<trigger>: <named thing>` — a prose mention
 names none — never more, a privileged position or chained prerequisite taking a `Low` block to `Informational` and the non-default configuration,
 counted last, never taking it below `Low`, and a `downgrade voided:` cell on a record whose `Judge:` line names a trigger puts its block above
-the record's severity, at most one level per trigger it names; its section and the histogram move with it (base skill's Severity Downgrade Rule; a carried verdict, a
+the record's severity, at most one level per trigger it names, and from 2.30.32 a `DISPUTED` verdict lowers its block one level from its record's severity, `Low` to
+`Informational` and `Informational` staying, never more (`| disputes not lowering their block a level <n> | lowered more <m>`); its section and the histogram move with it (base skill's Severity Downgrade Rule and Step 6 table; a carried verdict, a
 merge that raised the block, a void, a `reference:` or `UNCERTAIN cap:` reason and a class reference's floor set the level otherwise and are not
 counted); `merged`, `withdrawn` and
 `unverifiable` rows read `n/a`; (39) `section placement` — every record stands under the heading of its own severity
@@ -1058,7 +1062,17 @@ rationale, three words at least — and a body block's `Also at:` line naming th
 the record's <n>` shown when not 0; from 2.30.11 its severity line naming the row's class cell, `| heading class not the
 row's <n>` shown when not 0; from 2.30.20 a body block's Description its own record's, `| Description another record's
 <n>` shown when not 0 for a block whose Description is word for word another record's, at another sink and not merged
-into the block; (41) `appendix table` — the appendix holds every row of `disposition-table.md` as the
+into the block; from 2.30.31 a body block's Description keeping a name its record's Description gives, `| Description
+naming none of its record's names <n>` shown when not 0 for a block whose record's Description gives two names or more —
+a backticked span, a hex constant, a `file:line`, a snake_case or camelCase word — none of them in the block's
+Description (backticks aside) nor in that of a record merged into the block; from 2.30.32 a body block's Evidence its own
+record's, read for a record whose Evidence holds a fence — `| Evidence quoting no line of its record or source <n>` shown
+when not 0 for a block whose Evidence holds no line of its record's fence, of a record merged into the block or of a file
+the block cites (a placeholder sentence, a summary, a lone name, an empty fence), else `| Evidence holding none of its
+record's lines <m>` for one holding none of those fences' lines and not its `File:` sink's line — labels, elisions and
+line-number prefixes aside, a line with a secret literal masked in place still its line — and `| Evidence writing out its
+record's masks <k>` shown when not 0 for a block with a line its record's fence masks (`[REDACTED]`, `****`) written with
+the literal in the mask's place, the `File:` line too, unless a line of a record merged into the block reads so; (41) `appendix table` — the appendix holds every row of `disposition-table.md` as the
 file holds it; (42) `scope exclusions` — the appendix reproduces every row of `scope-excluded.txt`, and
 `excluded: <p> paths / <l> lines` has `p` its row count and `l` the lines of the regular files it names, counted from
 them; (43) `class clearances` — `class clearances <n>` is the number of lines across the worker files that hold
@@ -1206,7 +1220,8 @@ it. It writes nothing under `reviews/`: each batched
 row's verdict cell is its review record's `Verdict cell:` copied verbatim, and its block's `Adversarial:` line that
 cell, ` — ` and the record's `Rationale:` copied verbatim; a `WITHDRAWN — <guard file:line>: <reason>` cell makes the
 row `withdrawn`, its cell `n/a` and its appendix line `withdrawn: <worker record> — Step 6: <guard file:line>:
-<reason>`; a row of a batch the plan records `review not run:` reads `not reviewed` in its cell and `Adversarial: not
+<reason>`; a `merged` row a batch holds keeps its cell `n/a` while it stays merged and takes its review's cell and
+line once a merge undone returns it to the body, and one its review withdrew is `withdrawn` as above; a row of a batch the plan records `review not run:` reads `not reviewed` in its cell and `Adversarial: not
 reviewed (review <batch> did not complete)` in its block, a row Step 6's batches judge that no batch holds `not reviewed
 (no review batch holds this row)` — save one a merge undone returned to the body at a sink and class whose earlier verdict stands: its cell
 that verdict, as the continuity rule starts every row there, its block's line `<that cell> — not reviewed (no review
@@ -1245,7 +1260,10 @@ again when a repair returns, runs `python3 .llm-sast-scanner-cache/recheck.py --
 the set (while such rows wait for that cut, a plain `--review-pending` prints `review: uncut <n>`, never `review:
 complete`, and the plain recheck fails item (55) and prints `recheck: review uncut <n>` before its `mismatches` line): a supplementary batch of the rows Step 6 judges that no batch holds — a row part B or the repair changed or
 added, two such batches in a run at most — is reviewed as above and the writer started once more with `send part
-B:`. A run with no row in scope cuts no batch and reads `review: complete`.
+B:`. From 2.30.29 that batch also holds, after each row it cuts, every `merged` row of its VULN id whose record's
+severity `adv=` covers, that no batch holds, at whose sink and class no earlier verdict stands, and that is no record of
+the row's class above the row's own (that record raises the row's seen severity, and withdrawn by its review would take
+the row off its batch line), so the rest of a group whose kept row a review withdraws returns to the body already judged. A run with no row in scope cuts no batch and reads `review: complete`.
 
 **REVIEW DISPATCH.** `--review-batches` writes each batch's prompt from this text, its slots filled — `<skill>` the
 skill whose run the plan's `wrapper:` row names — the review worker's whole contract:
@@ -1588,6 +1606,9 @@ whose cells are its block's. The body is then
 rendered from the table: one Finding Format record per `body` row, in severity order, carrying the row's VULN id.
 Each block's CWE, Description, Impact, Flow and Evidence are its own record's, the record its row's `worker record` cell
 names, written from that record alone, never from another record's text, even a record of the same class or file.
+Its Description keeps the names its record's Description gives — the functions, constants, settings, routes and
+`file:line`s it cites — because a Description that retells the finding in general words describes nothing a reader can
+find in the code (recheck item (40)).
 Its severity line names the row's class cell — the class's reference stem, `[HIGH] VULN-012 — sql_injection
 [CONFIRMED]` — never a title or a display name a worker's record may carry, so one class reads one way across the report.
 Every block has one layout, so two runs' blocks diff line for line: the severity line, then
@@ -1972,18 +1993,26 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   The report header repeats the status on its first screen: a `Maturity:` line directly under `Base SHA:`, reading
   `Maturity: streak <n> — <mature | not mature>`, copied from this appendix line once it is derived and from nowhere
   else; a header whose `Maturity:` line differs from the appendix line is a STEP 3 error, repaired in place.
-- Risk-stable: one line, `risk: new crit/high <n> | risk-stable-streak <n> | <risk-stable | not risk-stable>` — `n` the
+- Risk-stable: one line, `risk: new crit/high <n> | raised to crit/high <u> | risk-stable-streak <s> | <risk-stable |
+  not risk-stable>` — `n` the
   new Critical/High keys of this run: the new ledger keys of recheck item (12) whose body record is rendered Critical or
-  High at its FINAL, post-Step-6 severity, so a High that Step 6 downgraded does not count. This is a SEPARATE signal from
+  High at its FINAL, post-Step-6 severity, so a High that Step 6 downgraded does not count; `u` the keys raised to
+  Critical/High: keys of the pre-write copy whose body record is rendered Critical or High at its final severity where
+  the newest earlier report holding the key rendered every block of it lower — to a reader, a sink raised from Medium to
+  High is as much a new serious finding as a new key, and a line blind to it reads stable over a run that raised several.
+  Both are counted as `python3 <this skill's directory>/recheck.py --severity-changes` prints them, run from the target
+  once the body is written; the command also lists every body key whose final severity differs from the one the newest
+  earlier report holding it gave. This is a SEPARATE signal from
   the maturity line and NEVER changes scan depth or coverage; it answers only whether new *serious* findings were
   discovered. The streak is derived, never asserted: the previous run line's `risk-stable-streak` plus one when `new
-  crit/high` is 0 and the plan holds no `worker not run:` line — no new serious finding and no unread partition — else 0; a
+  crit/high` and `raised to crit/high` are both 0 and the plan holds no `worker not run:` line — no new or raised serious
+  finding and no unread partition — else 0; a
   previous run line with no `risk-stable-streak=` field reads as 0. `risk-stable` is written only at a streak of 2 or more,
   and the memory's new run line carries the same `risk-stable-streak=<n>`, so the two never differ. The report header
   repeats it on its first screen: a `Risk:` line directly under the `Maturity:` line, reading `Risk: streak <n> —
   <risk-stable | not risk-stable>`, copied from this appendix line once derived and from nowhere else; a header whose
   `Risk:` line differs from the appendix line is a STEP 3 error, repaired in place. A report of a wrapper before 2.28.0
-  predates this line and does not carry it.
+  predates this line and does not carry it, and one before 2.30.31 carries no `raised to crit/high` field.
 - Body/histogram reconciliation: one line per severity, `<severity>: <records counted in body> / <histogram
   count>`, produced by recounting the finished body; every pair equal.
 
@@ -2706,6 +2735,10 @@ partition holding a `worker not run:` pair, since a worker that passed its gate 
   holds**: no batch judges such a row, the writer does, yet writers gave it `not reviewed (no review batch holds this
   row)`, `n/a` or `—`, so with no review behind it either it shipped unjudged at a severity `adv=` covers while every
   item passed.
+- **The supplementary cut batches a cut row's merged rows with it, because a review that withdrew a group's kept row
+  left the rest of the group unjudged**: part B undid the merges, re-merged the group under one of its rows, each
+  supplementary batch judged only that row and withdrew it, the next member came back, and the last shipped `not
+  reviewed` once both batches were spent, at a severity `adv=` covers.
 - **Two list entries registered on one line stay two entry points,** because one handler serving two methods is
   listed once per method: a recheck that resolved a cited line to its first entry read the second method's finding
   as the first's duplicate. A cell is read as the entry whose routes or whole name it names, and as written when it

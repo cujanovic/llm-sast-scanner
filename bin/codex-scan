@@ -11,11 +11,21 @@
 #   codex-scan <dir> "llm-sast-scanner-full-scan-loop . adv=critical,high,medium,low"   # devin-style; adv= is extracted
 #   codex-scan --usage <dir>
 #
-# NO_COLOR=1 off; CODEX_SCAN_COLOR=1/0 forces. Env: CODEX_SCAN_MODEL, CODEX_SCAN_SANDBOX (danger|safe|<mode>),
+# NO_COLOR=1 off; CODEX_SCAN_COLOR=1/0 forces. Env: CODEX_SCAN_MODEL (default gpt-6.2-sol), CODEX_SCAN_EFFORT (reasoning
+# effort on every start, either model; default xhigh), CODEX_SCAN_SANDBOX (danger|safe|<mode>),
 # CODEX_DEEP_POOL(50), CODEX_DEEP_LENS_TIMEOUT(10800s per D1/D2 worker), CODEX_DEEP_D3_TIMEOUT(D3 consolidation budget; default max(LENS_TIMEOUT,28800s)=8h). No worker-count cap: every pending worker runs (CODEX_DEEP_MAX_WORKERS, if set, is ignored).
 # Fidelity vs devin-scan: Devin reports ACU (billing store, orch/subagent split); codex has none, so codex-scan
 # reports TOKENS summed from its own per-phase logs (no split). Partitioning/prompts/lens set are the skill's own
 # STEP 1 output (same recheck.py Devin uses), so the scan itself is identical.
+# SCAN_ENGINE=devin (what devin-scan sets for a full-scan-loop invocation) starts every phase with `devin -p` instead of
+# `codex exec`: the same phases, prompts, pool, retries, fallbacks, gates and post-run checks. Only these differ: the start
+# command (DEVIN_BIN, default devin; --process-model DEVIN_PROCESS_MODEL, default in-process, so a timed-out start dies
+# with its process), its logs (devin-run-*.log, one devin-transcript-*.json per start), the provider-refusal text it
+# reads, its models (DEVIN_MODEL, else gpt-6-2-sol-xhigh — the Devin config's model is not read; fallback
+# DEVIN_FLAG_FALLBACK_MODEL, default gpt-6-1-sol-xhigh; DEVIN_FLAG_STARTS / DEVIN_FLAG_FALLBACK_STARTS / DEVIN_FLAG_PAUSE), its pool (DEVIN_DEEP_POOL,
+# default 4: each start is a Devin process) and its usage (ACU and tokens from Devin's session store, per phase).
+# SCAN_FLAG_SWITCH=<n>:<p> (default 12:60; <n> alone 60 percent; 0 off): once <n> workers and reviews have had their first
+# start on the configured model and <p> percent of those starts were provider refusals, the later ones go to the fallback.
 set -u
 
 # The post-run checks a run ends with — a recorded recheck set after the report, its grouped views, its prefix, who ran
@@ -229,19 +239,26 @@ def main():
     else:
         out(f"prefix  WARNING — {rep} is not `{want}_sast_report-…` ({src}: {want})")
     # reviews — the Step 6 review fan-out: a batch's review is a dispatched worker's when this run holds the evidence of
-    # one — a codex `phase=review:review-<batch>` exec log, or a Devin subagent started on that batch's send line
+    # one — a `phase=review:review-<batch>` start log (codex exec or orchestrated Devin start), or a Devin subagent started
+    # on that batch's send line
     btxt = (C / "reviews" / "batches.md").read_text(errors="replace") if (C / "reviews" / "batches.md").is_file() else ""
     st_p = re.search(r"^started:\s*(\S+)", plan, re.M); st_b = re.search(r"^started:\s*(\S+)", btxt, re.M)
     if btxt and st_p and st_b and st_p.group(1) == st_b.group(1):
         batches = sorted(set(re.findall(r"^([rs]\d+)\.\d+ \| ", btxt, re.M)), key=lambda b_: (b_[0], int(b_[1:])))
         by, kinds = set(), []
         logs = [f for f in d.glob("codex-run-*.log") if f.stat().st_mtime >= since - 5]
-        for f in logs:
+        # a Devin start under codex-scan's orchestrator (SCAN_ENGINE=devin) leaves a devin-run-*.log whose `meta |` line
+        # names its phase, as a codex exec log does; the single session's own log has no such line
+        dlogs = [f for f in d.glob("devin-run-*.log") if f.stat().st_mtime >= since - 5
+                 and "[devin-scan] meta |" in f.read_text(errors="replace")[:4000]]
+        for f in logs + dlogs:
             m = re.search(r"phase=review:review-([rs]\d+) ", f.read_text(errors="replace")[:4000])
             if m:
                 by.add(m.group(1))
         if logs:
             kinds.append("codex review execs")
+        if dlogs:
+            kinds.append("Devin review starts")
         tj = d / "devin-transcript.json"
         if tj.is_file() and tj.stat().st_mtime >= since - 5:
             import json
@@ -361,6 +378,39 @@ export PATH="$HOME/bin:$HOME/.local/bin:$PATH"
 # re-invokes the copy, not the installed one. CODEX_SCAN_SELF overrides (testing).
 SELF="${CODEX_SCAN_SELF:-}"
 if [ -z "$SELF" ]; then case "$0" in /*) SELF="$0" ;; *) SELF="$HOME/bin/codex-scan" ;; esac; fi
+# the backend every start runs on (header): codex, or devin when devin-scan hands a full-scan-loop invocation over; the
+# internal re-invocations inherit it
+ENGINE="${SCAN_ENGINE:-codex}"
+case "$ENGINE" in codex|devin) ;; *) echo "codex-scan: SCAN_ENGINE is codex or devin, not '$ENGINE'" >&2; exit 1 ;; esac
+export SCAN_ENGINE="$ENGINE"
+if [ "$ENGINE" = devin ]; then
+  NAME=devin-scan; LOGPFX=devin-run; REFUSE_RX='Provider refusal|"cognition\.ai/errorKind": "content_filter"'
+  FLAG_STARTS="${DEVIN_FLAG_STARTS:-3}"; FB_MODEL="${DEVIN_FLAG_FALLBACK_MODEL-gpt-6-1-sol-xhigh}"
+  FB_STARTS="${DEVIN_FLAG_FALLBACK_STARTS:-2}"; FLAG_PAUSE="${DEVIN_FLAG_PAUSE:-10}"
+else
+  NAME=codex-scan; LOGPFX=codex-run; REFUSE_RX='flagged for possible cybersecurity risk'
+  FLAG_STARTS="${CODEX_FLAG_STARTS:-3}"; FB_MODEL="${CODEX_FLAG_FALLBACK_MODEL-gpt-6.1-sol}"
+  FB_STARTS="${CODEX_FLAG_FALLBACK_STARTS:-2}"; FLAG_PAUSE="${CODEX_FLAG_PAUSE:-5}"
+fi
+# every start of a backend, on every model, runs with that backend's context window and compaction point, set per start
+# (the user's codex and Devin config files are not changed): codex gets the window and its auto-compaction limit, Devin
+# one compaction threshold (summary made and applied at the same size). Empty leaves a backend's own default. codex
+# compacts at 800K in an 872K window (its compaction drops part of the first message); Devin at 450K (it keeps the first message)
+CTX_WINDOW="${SCAN_CONTEXT_WINDOW-872000}"; CTX_COMPACT="${SCAN_COMPACT_AT-$([ "$ENGINE" = devin ] && echo 450000 || echo 800000)}"
+
+# Ctrl-C sends SIGINT to the terminal's whole foreground group. Each shell that runs a start stops it (TERM to it and to
+# the children it has then, read first so none is missed) and exits 130; the top level exits 130 once its foreground
+# command returns. A pool's xargs returns normally on Ctrl-C, so without the trap the run would go on to its retry pass
+# and D3. The same command resumes the run (a new-scan redoes STEP 1 whenever invoked, so it starts over). A shell
+# started with SIGINT ignored (nohup, `&` in a script) cannot set the trap: Ctrl-C does not reach it either.
+on_int() { if [ "${xHOLD:-0}" = 1 ]; then xINTR=1; return 0; fi  # the repair's restore check runs first (below)
+  trap - INT; local k_=""; [ -n "${xPF:-}" ] && rm -f "$xPF"
+  if [ -n "${xCUR:-}" ]; then k_=$(pgrep -P "$xCUR" 2>/dev/null | tr '\n' ' '); kill "$xCUR" 2>/dev/null; [ -n "$k_" ] && kill $k_ 2>/dev/null; fi
+  if [ "$xROLE" = top ]; then if [ "${NEWSCAN:-0}" = 1 ]; then echo "[$NAME] interrupted — run again, a new-scan starts over from STEP 1"
+    else echo "[$NAME] interrupted — run the same command again to resume (sealed work is kept)"; fi; fi
+  exit 130; }
+xCUR=""; case "${1:-}" in __exec|__wexec|__review|__worker|__pack|__refcut) xROLE=internal ;; *) xROLE=top ;; esac
+trap on_int INT
 
 if [ -n "${CODEX_SCAN_COLOR:-}" ]; then COLOR=$CODEX_SCAN_COLOR
 elif [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then COLOR=1
@@ -371,17 +421,24 @@ else B=; D=; R=; RED=; GRN=; CYN=; YEL=; fi
 dur() { local s=$1; if [ "$s" -ge 3600 ]; then printf '%dh %02dm' $((s/3600)) $((s%3600/60));
   elif [ "$s" -ge 60 ]; then printf '%dm %02ds' $((s/60)) $((s%60)); else printf '%ds' "$s"; fi; }
 
+# the model a start runs on: CODEX_SCAN_MODEL, else gpt-6.2-sol (the model in ~/.codex/config.toml is not read)
+# under devin: DEVIN_MODEL, else gpt-6-2-sol-xhigh (the model in ~/.config/devin/config.json is not read)
 resolve_model() {
-  local m="${CODEX_SCAN_MODEL:-}"
-  [ -n "$m" ] || m=$(sed -nE 's/^[[:space:]]*model[[:space:]]*=[[:space:]]*"?([^"#]+)"?.*/\1/p' ~/.codex/config.toml 2>/dev/null | head -1)
-  echo "$m"
+  if [ "$ENGINE" = devin ]; then
+    echo "${DEVIN_MODEL:-gpt-6-2-sol-xhigh}"
+  else echo "${CODEX_SCAN_MODEL:-gpt-6.2-sol}"; fi
 }
+# <model> <command...>: the command on that model — the backend's model variable set for that call alone
+with_model() { local m_="$1"; shift; if [ "$ENGINE" = devin ]; then DEVIN_MODEL="$m_" "$@"; else CODEX_SCAN_MODEL="$m_" "$@"; fi; }
+# the reasoning effort every start runs at, on the fallback model too: CODEX_SCAN_EFFORT, else xhigh
+resolve_effort() { echo "${CODEX_SCAN_EFFORT:-xhigh}"; }
 
 # result file for a prompt is complete when it ends with the worker sentinel
 result_done() { [ -f "$1" ] && tail -3 "$1" 2>/dev/null | grep -q '<!-- LLM-SAST-COMPLETE lens='; }
 
 # aggregate usage across every phase log of one run (grouped by runid in the meta line), devin-scan-shaped.
-aggregate_usage() {
+aggregate_usage() { if [ "$ENGINE" = devin ]; then aggregate_usage_devin "$@"; else aggregate_usage_codex "$@"; fi; }
+aggregate_usage_codex() {
   COLOR=$COLOR python3 - "$@" <<'PY'
 import glob, json, os, re, sys, collections
 d = os.path.abspath(sys.argv[1])
@@ -471,23 +528,160 @@ print("\n".join(pretty))
 PY
 }
 
-# one codex exec, logged with runid+phase, self-watchdogged, quiet. <dir> <phase> <timeout> <runid> <prompt>
+# aggregate usage of one devin-backend run: every start's log (its meta line names the run, the phase, the model and the
+# transcript the start exported), each start's session read from Devin's session store (read-only) — its model
+# responses counted once by message id, ACU and tokens summed — grouped by phase as the codex aggregator groups them.
+# Sessions started in the directory inside the run that no start's transcript names are counted apart, never dropped.
+aggregate_usage_devin() {
+  COLOR=$COLOR python3 - "$@" <<'PY'
+import glob, json, os, re, sys, sqlite3, collections
+d = os.path.abspath(sys.argv[1])
+want_runid = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
+wall = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+color = os.environ.get("COLOR") == "1"
+B,D,R,CYN,YEL = ("\033[1m","\033[2m","\033[0m","\033[36m","\033[33m") if color else ("",)*5
+def human(n):
+    for dv,sf in ((1e9,"B"),(1e6,"M"),(1e3,"K")):
+        if n>=dv: return f"{n/dv:.1f}{sf}"
+    return str(int(n))
+logs=[]
+for lg in glob.glob(os.path.join(d,"devin-run-*.log")):
+    meta={"runid":None,"phase":"?","model":None,"started":None,"transcript":None}
+    try:
+        for ln in open(lg,errors="replace"):
+            ln=ln.strip()
+            if ln.startswith("[devin-scan] exit="): meta["rc"]=ln.split("=",1)[1].split()[0]; continue
+            if ln.startswith("[devin-scan] meta"):
+                for k in ("runid","phase","model","started","transcript"):
+                    mm=re.search(rf"{k}=([^|]+)",ln)
+                    if mm: meta[k]=mm.group(1).strip()
+    except OSError: continue
+    if not meta["runid"]: continue
+    st=int(meta["started"]) if (meta["started"] and meta["started"].isdigit()) else None
+    sid=None
+    try: sid=json.load(open(meta["transcript"])).get("session_id") if meta["transcript"] else None
+    except (OSError, ValueError): pass
+    logs.append({"phase":meta["phase"],"model":meta["model"],"runid":meta["runid"],"rc":meta.get("rc"),"started":st,
+                 "end":int(os.path.getmtime(lg)),"sid":sid,"acu":0.0,"tok":collections.Counter(),"n":0})
+if not logs: print("[devin-scan] usage — no devin-backend run logs found"); sys.exit(0)
+if not want_runid: want_runid=max((l["runid"] for l in logs if l["runid"]), default=None)
+run=[l for l in logs if l["runid"]==want_runid]; run.sort(key=lambda l: l["started"] or 0)
+db=os.path.expanduser("~/.local/share/devin/cli/sessions.db"); note=""; extra=[]
+def session(con,sid):
+    seen,acu,n=set(),0.0,0; tok=collections.Counter()
+    for (m,) in con.execute("SELECT chat_message FROM message_nodes WHERE session_id=? AND chat_message LIKE '%committed_acu_cost%'",(sid,)):
+        try: j=json.loads(m)
+        except ValueError: continue
+        mid=j.get("message_id")
+        if mid in seen: continue
+        seen.add(mid); md=j.get("metadata") or {}; acu+=md.get("committed_acu_cost") or 0; n+=1
+        for k in ("input_tokens","output_tokens","cache_read_tokens","cache_creation_tokens"):
+            v=(md.get("metrics") or {}).get(k)
+            if isinstance(v,(int,float)): tok[k]+=v
+    return acu,tok,n
+if not os.path.exists(db): note="session store not found: no ACU"
+else:
+    try:
+        try:
+            con=sqlite3.connect(f"file:{db}?mode=ro",uri=True,timeout=10); con.execute("select 1 from sessions limit 1")
+        except sqlite3.OperationalError:
+            con=sqlite3.connect(f"file:{db}?mode=ro&immutable=1",uri=True,timeout=10)
+        named=set()
+        for l in run:
+            if l["sid"]: l["acu"],l["tok"],l["n"]=session(con,l["sid"]); named.add(l["sid"])
+        t0=min((l["started"] for l in run if l["started"]),default=None)
+        if t0:
+            t1=max(l["end"] for l in run)+60
+            for (sid,) in con.execute("SELECT id FROM sessions WHERE working_directory=? AND created_at>=? AND created_at<=?",(d,t0-5,t1)):
+                if sid not in named: extra.append((sid,)+session(con,sid))
+    except sqlite3.Error as e: note=f"session store unreadable: {e}"
+acu=sum(l["acu"] for l in run)+sum(x[1] for x in extra); tok=collections.Counter()
+for l in run: tok.update(l["tok"])
+for x in extra: tok.update(x[2])
+nresp=sum(l["n"] for l in run)+sum(x[3] for x in extra)
+model=next((l["model"] for l in run if l["model"]),"(unknown)")
+fb_runs=[l for l in run if l["model"] and l["model"]!=model]
+fb_line=(f"[devin-scan] fallback — {len(fb_runs)} start{'' if len(fb_runs)==1 else 's'} on another model: "
+         + ", ".join(f"{(l['phase'] or '?')[5:] if (l['phase'] or '').startswith('lens:') else l['phase']} on {l['model']}"
+                     + (" (finished)" if l.get("rc")=="0" else "") for l in fb_runs)) if fb_runs else None
+if wall is None:
+    sts=[l["started"] for l in run if l["started"]]; wall=(max(l["end"] for l in run)-min(sts)) if sts else None
+def fmt(s): return "?" if s is None else (f"{s//3600}h {s%3600//60:02d}m" if s>=3600 else f"{s//60}m {s%60:02d}s")
+byph=collections.OrderedDict()
+for l in run:
+    g=byph.setdefault(l["phase"] or "?", {"phase":l["phase"],"acu":0.0,"started":l["started"],"end":l["end"],"n":0,"nosid":0})
+    g["acu"]+=l["acu"]; g["n"]+=1; g["end"]=max(g["end"],l["end"]); g["nosid"]+=0 if l["sid"] else 1
+    if l["started"] and (not g["started"] or l["started"]<g["started"]): g["started"]=l["started"]
+rows=list(byph.values()); lens_ph=[g for g in rows if (g["phase"] or "").startswith("lens:")]
+starts=lambda g: f" ({g['n']} starts)" if g["n"]>1 else ""
+nm=lambda g: (g["phase"] or "?")[5:] if (g["phase"] or "").startswith("lens:") else (g["phase"] or "?")
+nos=sum(g["nosid"] for g in rows)
+plain=[f"[devin-scan] usage — run {want_runid or '?'} | model {model} | {len(run)} phase start{'' if len(run)==1 else 's'} | "
+       f"{nresp} model responses | {acu:.2f} ACU" + (f" | active {fmt(wall)}" if wall is not None else "") + (f" | {note}" if note else ""),
+       f"[devin-scan] tokens — input {tok['input_tokens']:,} | output {tok['output_tokens']:,} | "
+       f"cache read {tok['cache_read_tokens']:,} | cache write {tok['cache_creation_tokens']:,}",
+       f"[devin-scan] workers — {len(lens_ph)} lens x partition worker{'' if len(lens_ph)==1 else 's'} | "
+       + ", ".join(f"{nm(g)} {g['acu']:.2f}{starts(g)}" for g in rows)]
+if nos or extra:
+    plain.append(f"[devin-scan] sessions — {nos} start{'' if nos==1 else 's'} exported no session id; "
+                 f"{len(extra)} other session{'' if len(extra)==1 else 's'} in the directory during the run ({sum(x[1] for x in extra):.2f} ACU, counted in the total)")
+if fb_line: plain.append(fb_line)
+if sys.argv[3:] and sys.argv[3]:
+    with open(sys.argv[3],"a") as f: f.write("\n".join(plain)+"\n")
+if not color: print("\n".join(plain)); sys.exit(0)
+dot=f" {D}·{R} "; lab=lambda s: f"   {D}{s:<9}{R}"
+pretty=[f" {CYN}── usage {'─'*52}{R}",
+        lab("run")+f"{B}{want_runid or '?'}{R}{dot}{model}{dot}{len(run)} phase starts",
+        lab("ACU")+f"{B}{YEL}{acu:.2f}{R}{dot}{nresp:,} model responses" + (f"{dot}{D}active{R} {fmt(wall)}" if wall is not None else "") + (f"{dot}{note}" if note else ""),
+        lab("tokens")+f"{D}in{R} {human(tok['input_tokens'])}{dot}{D}out{R} {human(tok['output_tokens'])}{dot}"
+        f"{D}cache read{R} {human(tok['cache_read_tokens'])}{dot}{D}cache write{R} {human(tok['cache_creation_tokens'])}",
+        lab("workers")+f"{B}{len(lens_ph)}{R} lens×partition"]
+if nos or extra: pretty.append(lab("sessions")+plain[3].split(" — ",1)[1])
+if fb_line: pretty.append(lab("fallback")+fb_line.split(" — ",1)[1])
+for g in rows:
+    secs=(g["end"]-g["started"]) if g["started"] else None
+    pretty.append(f"   {'':<9}{D}{nm(g):<20}{R} {g['acu']:.2f} ACU{starts(g)}"+(f" {D}·{R} {fmt(secs)}" if secs is not None else ""))
+pretty.append(f" {CYN}{'─'*61}{R}")
+print("\n".join(pretty))
+PY
+}
+
+# one start (codex exec, or devin -p under the devin backend), logged with runid+phase, self-watchdogged, quiet.
+# <dir> <phase> <timeout> <runid> <prompt>
 run_codex_exec() {
-  local xDIR="$1" xPHASE="$2" xTIMEOUT="$3" xRUNID="$4" xPROMPT="$5" xMODEL xLOG xSTART xPID xGUARD xRC
+  local xDIR="$1" xPHASE="$2" xTIMEOUT="$3" xRUNID="$4" xPROMPT="$5" xMODEL xEFFORT xLOG xSTART xPID xGUARD xRC
   xMODEL=$(resolve_model); local xMODELFLAG=(); [ -n "$xMODEL" ] && xMODELFLAG=(-m "$xMODEL")
-  local xPERM
+  xEFFORT=$(resolve_effort); local xEFFORTFLAG=(-c "model_reasoning_effort=\"$xEFFORT\"")
+  local xPERM xPF xCTX=()
+  # the prompt goes in through a file, never the argument list: a worker's prompt carries its references in full and
+  # can pass the system's argument-size limit
+  xPF=$(mktemp "${TMPDIR:-/tmp}/$NAME-prompt.XXXXXX") || return 1; printf '%s' "$xPROMPT" > "$xPF"
   case "${CODEX_SCAN_SANDBOX:-danger}" in
     danger|"") xPERM=(--dangerously-bypass-approvals-and-sandbox) ;;
     safe) xPERM=(--approve-for-me) ;;
     *) xPERM=(-s "${CODEX_SCAN_SANDBOX}") ;;
   esac
+  if [ "$ENGINE" = devin ]; then
+    # one log and one exported transcript per start, in the target root (never the cache, whose state the D1 and writer
+    # fallbacks compare); the id carries the process and a random part, so starts in one second never share a file
+    local xID xTR xPM=(); xID="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"; xLOG="$xDIR/devin-run-$xID.log"; xTR="$xDIR/devin-transcript-$xID.json"
+    xSTART=$(date +%s); CODEX_LAST_LOG="$xLOG"; xMODELFLAG=(); [ -n "$xMODEL" ] && xMODELFLAG=(--model "$xMODEL")
+    [ -n "${DEVIN_PROCESS_MODEL-in-process}" ] && xPM=(--process-model "${DEVIN_PROCESS_MODEL-in-process}")
+    [ -n "$CTX_COMPACT" ] && xCTX=(--compaction-thresholds "$CTX_COMPACT,$CTX_COMPACT")
+    printf '[devin-scan] meta | runid=%s | phase=%s | model=%s | effort=%s | started=%s | sandbox=%s | dir=%s | transcript=%s\n' \
+      "$xRUNID" "$xPHASE" "${xMODEL:-(devin default)}" "in the model id" "$xSTART" "permission dangerous" "$xDIR" "$xTR" >> "$xLOG"
+    ( cd "$xDIR" && exec "${DEVIN_BIN:-devin}" --permission-mode dangerous "${xPM[@]+"${xPM[@]}"}" "${xCTX[@]+"${xCTX[@]}"}" --export "$xTR" \
+        "${xMODELFLAG[@]+"${xMODELFLAG[@]}"}" --prompt-file "$xPF" -p ) </dev/null >> "$xLOG" 2>&1 &
+  else
   xLOG="$xDIR/codex-run-$(date +%Y%m%d-%H%M%S)-$$.log"; xSTART=$(date +%s); CODEX_LAST_LOG="$xLOG"
-  printf '[codex-scan] meta | runid=%s | phase=%s | model=%s | started=%s | sandbox=%s | dir=%s\n' \
-    "$xRUNID" "$xPHASE" "${xMODEL:-(codex default)}" "$xSTART" "${CODEX_SCAN_SANDBOX:-danger}" "$xDIR" >> "$xLOG"
-  # ${arr[@]+...} guard: bash 3.2 errors on "${empty[@]}" under set -u
-  "${CODEX_BIN:-codex}" exec --json --skip-git-repo-check -C "$xDIR" "${xPERM[@]+"${xPERM[@]}"}" "${xMODELFLAG[@]+"${xMODELFLAG[@]}"}" \
-    -o "$xDIR/codex-last-message-$$.txt" "$xPROMPT" </dev/null >> "$xLOG" 2>&1 &
-  xPID=$!
+  printf '[%s] meta | runid=%s | phase=%s | model=%s | effort=%s | started=%s | sandbox=%s | dir=%s\n' "$NAME" \
+    "$xRUNID" "$xPHASE" "${xMODEL:-(codex default)}" "$xEFFORT" "$xSTART" "${CODEX_SCAN_SANDBOX:-danger}" "$xDIR" >> "$xLOG"
+  [ -n "$CTX_WINDOW" ] && xCTX+=(-c "model_context_window=$CTX_WINDOW"); [ -n "$CTX_COMPACT" ] && xCTX+=(-c "model_auto_compact_token_limit=$CTX_COMPACT")
+  # ${arr[@]+...} guard: bash 3.2 errors on "${empty[@]}" under set -u; `-` reads the prompt from standard input
+  "${CODEX_BIN:-codex}" exec --json --skip-git-repo-check -C "$xDIR" "${xPERM[@]+"${xPERM[@]}"}" "${xMODELFLAG[@]+"${xMODELFLAG[@]}"}" "${xEFFORTFLAG[@]}" \
+    "${xCTX[@]+"${xCTX[@]}"}" -o "$xDIR/codex-last-message-$$.txt" - < "$xPF" >> "$xLOG" 2>&1 &
+  fi
+  xPID=$!; xCUR=$xPID
   if [ "${xTIMEOUT:-0}" -gt 0 ] 2>/dev/null; then
     # the watchdog polls instead of sleeping the whole timeout, so it ends with its exec: an interrupted run (Ctrl-C
     # kills this shell, but a background subshell ignores SIGINT) leaves no armed guard behind. It kills only the
@@ -504,34 +698,73 @@ run_codex_exec() {
           fi
         fi
         sleep 5; done ) & xGUARD=$!
-    wait "$xPID" 2>/dev/null; xRC=$?; kill "$xGUARD" 2>/dev/null; wait "$xGUARD" 2>/dev/null  # reaped: no 'Terminated' notice when a restart follows
-  else wait "$xPID" 2>/dev/null; xRC=$?; fi
-  printf '[codex-scan] exit=%s phase=%s %dm log=%s\n' "$xRC" "$xPHASE" $(( ($(date +%s)-xSTART)/60 )) "$xLOG" >> "$xLOG"
+    wait "$xPID" 2>/dev/null; xRC=$?; xCUR=""; kill "$xGUARD" 2>/dev/null; wait "$xGUARD" 2>/dev/null  # reaped: no 'Terminated' notice when a restart follows
+  else wait "$xPID" 2>/dev/null; xRC=$?; xCUR=""; fi
+  rm -f "$xPF"
+  printf '[%s] exit=%s phase=%s %dm log=%s\n' "$NAME" "$xRC" "$xPHASE" $(( ($(date +%s)-xSTART)/60 )) "$xLOG" >> "$xLOG"
   return "$xRC"
 }
 
 # a start the provider's classifier refused ("flagged for possible cybersecurity risk") is started again at once, up to
 # CODEX_FLAG_STARTS starts (default 3) on the configured model, then up to CODEX_FLAG_FALLBACK_STARTS more (default 2) on
-# CODEX_FLAG_FALLBACK_MODEL (default gpt-6-astra; empty, or the configured model itself, turns the fallback off).
-# Any other failure returns unchanged, on either model.
-# <dir> <phase> <timeout> <runid> <prompt>
+# CODEX_FLAG_FALLBACK_MODEL (default gpt-6.1-sol, at the same reasoning effort; empty, or the configured model itself,
+# turns the fallback off).
+# A start on the configured model that exits 0 without writing its owed file — absent or byte-identical after it, and
+# unsealed — is a start the model declined: it starts once more at once on the fallback model, the configured model's
+# remaining starts skipped. Any other failure returns unchanged, on either model.
+# <dir> <phase> <timeout> <runid> <prompt> [owed file]
+# A run's switch to the fallback model: the first start a worker or review makes this run, on the configured model, adds
+# its outcome to the run's tally (SCAN_FLAG_TALLY, a directory outside the target the top level makes before D2, so no
+# cache state the writer and D1 checks compare holds it) — first starts alone, since only a refused start is started
+# again and counting the later ones would read a worker the provider refuses every time as many refusals. Once at least
+# <n> first starts have ended and <p> percent of them were provider refusals (SCAN_FLAG_SWITCH=<n>:<p>, default 12:60; 0
+# or empty turns it off), every later worker and review start of the run goes to the fallback model at once — the
+# configured model's starts skipped, as after its last refused start — and the run says so once. It moves starts the
+# configured model would have taken as well; a writer start is not moved.
+flag_tripped() { [ -n "${SCAN_FLAG_TALLY:-}" ] && [ -d "$SCAN_FLAG_TALLY/tripped" ]; }
+flag_note() {  # <R|A>: one ended first start on the configured model — refused by the provider, or not
+  local t_="${SCAN_FLAG_TALLY:-}" sw_="${SCAN_FLAG_SWITCH-12:60}" s_ n_ r_ mn_ pc_ to_=()
+  [ -n "$t_" ] && [ -d "$t_" ] || return 0
+  printf '%s\n' "$1" >> "$t_/starts"
+  case "$sw_" in ""|0) return 0 ;; *:*) mn_=${sw_%%:*}; pc_=${sw_#*:} ;; *) mn_=$sw_; pc_=60 ;; esac
+  case "$mn_:$pc_" in *[!0-9:]*|:*|*:) return 0 ;; esac
+  s_=$(cat "$t_/starts" 2>/dev/null); n_=$(printf '%s\n' "$s_" | grep -c .); r_=$(printf '%s\n' "$s_" | grep -c '^R$')  # one read: both counts from it
+  [ "${n_:-0}" -ge "$mn_" ] && [ "${n_:-0}" -gt 0 ] && [ $(( ${r_:-0} * 100 )) -ge $(( pc_ * n_ )) ] || return 0
+  if mkdir "$t_/tripped" 2>/dev/null; then  # one shell wins the mkdir: the run says it once
+    [ -n "${CODEX_LAST_LOG:-}" ] && to_=("$CODEX_LAST_LOG")
+    printf '[%s] %s of %s first worker and review starts on %s were refused by the provider — every later worker and review start of this run goes to the fallback model %s at once (SCAN_FLAG_SWITCH=0 turns this off)\n' \
+      "$NAME" "${r_:-0}" "$n_" "$(resolve_model)" "$FB_MODEL" | tee -a "$t_/note" "${to_[@]+"${to_[@]}"}" >&2
+  fi
+}
+own_sig() { if [ -f "$1" ]; then cksum < "$1"; else echo absent; fi; }
+own_sealed() { [ -f "$1" ] && tail -3 "$1" 2>/dev/null | grep -q '<!-- LLM-SAST-COMPLETE '; }
 run_flag_starts() {
-  local fD="$1" fPH="$2" fTO="$3" fRID="$4" fPR="$5" fN=0 fRC fCUR
-  local fMAX="${CODEX_FLAG_STARTS:-3}" fFB="${CODEX_FLAG_FALLBACK_MODEL-gpt-6-astra}" fFBN="${CODEX_FLAG_FALLBACK_STARTS:-2}"
+  local fD="$1" fPH="$2" fTO="$3" fRID="$4" fPR="$5" fOWN="${6:-}" fN=0 fRC fCUR fS0
+  local fMAX="$FLAG_STARTS" fFB="$FB_MODEL" fFBN="$FB_STARTS"
   fCUR=$(resolve_model); [ "$fFB" = "$fCUR" ] && fFB=""; [ -n "$fFB" ] || fFBN=0
+  local fSW=0; [ "$fFBN" -gt 0 ] && flag_tripped && { fN=$fMAX; fSW=1; }  # the run's switch tripped (above): the fallback at once
   while :; do
-    fN=$((fN+1)); CODEX_LAST_LOG=""
-    if [ "$fN" -gt "$fMAX" ]; then CODEX_SCAN_MODEL="$fFB" run_codex_exec "$fD" "$fPH" "$fTO" "$fRID" "$fPR"; fRC=$?
-    else run_codex_exec "$fD" "$fPH" "$fTO" "$fRID" "$fPR"; fRC=$?; fi
-    [ "$fRC" = 0 ] && return 0
-    grep -q 'flagged for possible cybersecurity risk' "$CODEX_LAST_LOG" 2>/dev/null || return "$fRC"
-    [ "$fN" -ge $((fMAX+fFBN)) ] && return "$fRC"
-    if [ "$fN" -ge "$fMAX" ]; then
-      printf '[codex-scan] provider flag on start %s of %s — starting again on the fallback model %s\n' "$fN" "$((fMAX+fFBN))" "$fFB" >> "$CODEX_LAST_LOG"
-    else
-      printf '[codex-scan] provider flag on start %s of %s — starting again\n' "$fN" "$((fMAX+fFBN))" >> "$CODEX_LAST_LOG"
+    fN=$((fN+1)); CODEX_LAST_LOG=""; fS0=$(own_sig "$fOWN")
+    if [ "$fN" -gt "$fMAX" ]; then with_model "$fFB" run_codex_exec "$fD" "$fPH" "$fTO" "$fRID" "$fPR"; fRC=$?
+      [ "$fSW" = 1 ] && printf '[%s] started on the fallback model %s at once: the run switched to it (SCAN_FLAG_SWITCH)\n' "$NAME" "$fFB" >> "$CODEX_LAST_LOG"; fSW=0
+    else run_codex_exec "$fD" "$fPH" "$fTO" "$fRID" "$fPR"; fRC=$?
+      if [ "$fN" = 1 ] && [ "$fFBN" -gt 0 ]; then if [ "$fRC" != 0 ] && grep -qE "$REFUSE_RX" "$CODEX_LAST_LOG" 2>/dev/null; then flag_note R; else flag_note A; fi; fi; fi
+    if [ "$fRC" = 0 ]; then
+      if [ -n "$fOWN" ] && [ "$fN" -le "$fMAX" ] && [ "$fFBN" -gt 0 ] && ! own_sealed "$fOWN" && [ "$(own_sig "$fOWN")" = "$fS0" ]; then
+        printf '[%s] start %s exited 0 without writing %s — starting again on the fallback model %s\n' "$NAME" "$fN" "${fOWN#"$fD"/}" "$fFB" >> "$CODEX_LAST_LOG"
+        fN=$fMAX; sleep "$FLAG_PAUSE"; continue
+      fi
+      return 0
     fi
-    sleep "${CODEX_FLAG_PAUSE:-5}"
+    grep -qE "$REFUSE_RX" "$CODEX_LAST_LOG" 2>/dev/null || return "$fRC"
+    [ "$fN" -ge $((fMAX+fFBN)) ] && return "$fRC"
+    [ "$fN" -lt "$fMAX" ] && [ "$fFBN" -gt 0 ] && flag_tripped && { fN=$fMAX; fSW=1; }  # the run switched meanwhile
+    if [ "$fN" -ge "$fMAX" ]; then
+      printf '[%s] provider flag on start %s of %s — starting again on the fallback model %s\n' "$NAME" "$fN" "$((fMAX+fFBN))" "$fFB" >> "$CODEX_LAST_LOG"
+    else
+      printf '[%s] provider flag on start %s of %s — starting again\n' "$NAME" "$fN" "$((fMAX+fFBN))" >> "$CODEX_LAST_LOG"
+    fi
+    sleep "$FLAG_PAUSE"
   done
 }
 
@@ -540,7 +773,11 @@ run_flag_starts() {
 # but only from the state it began with: before the first start every regular file at the cache's top level is copied
 # aside and the target root's report files are listed; after a refused start those cache files are put back, cache files
 # the start created are removed, and report files it created are removed — a report that existed before is never touched.
+# A part A or part B start on the configured model that exits 0 having written nothing — every top-level cache file and
+# every report as the snapshot holds them — was declined by the model: it starts once more at once on the fallback model.
+# A repair is never started again this way: one that changes nothing may be its answer.
 # Any other failure returns unchanged. A refusal on every start leaves the state restored and says how to resume.
+writer_reports() { local f; for f in "$1"/sast_report-* "$1"/*_sast_report-*; do [ -f "$f" ] && printf '%s %s\n' "$(basename "$f")" "$(cksum < "$f")"; done; return 0; }
 writer_snap() {  # <dir> <snapdir>
   local sD="$1" sS="$2" f
   mkdir -p "$sS/cache"; : > "$sS/cache.list"; : > "$sS/reports.list"
@@ -548,7 +785,16 @@ writer_snap() {  # <dir> <snapdir>
     [ -f "$f" ] || continue; cp -p "$f" "$sS/cache/"; basename "$f" >> "$sS/cache.list"
   done
   for f in "$sD"/sast_report-* "$sD"/*_sast_report-*; do [ -f "$f" ] && basename "$f" >> "$sS/reports.list"; done
+  writer_reports "$sD" > "$sS/reports.sum"
   return 0
+}
+writer_unchanged() {  # <dir> <snapdir>: the start wrote nothing the snapshot holds — no top-level cache file or report added, removed or changed
+  local uD="$1" uS="$2" f b
+  for f in "$uD/.llm-sast-scanner-cache"/*; do
+    [ -f "$f" ] || continue; b=$(basename "$f"); grep -qxF "$b" "$uS/cache.list" && cmp -s "$f" "$uS/cache/$b" || return 1
+  done
+  while IFS= read -r b; do [ -z "$b" ] || [ -f "$uD/.llm-sast-scanner-cache/$b" ] || return 1; done < "$uS/cache.list"
+  [ "$(writer_reports "$uD")" = "$(cat "$uS/reports.sum")" ]
 }
 writer_restore() {  # <dir> <snapdir>
   local rD="$1" rS="$2" f b
@@ -565,57 +811,238 @@ writer_restore() {  # <dir> <snapdir>
 }
 run_writer_starts() {  # <dir> <phase> <timeout> <runid> <prompt>
   local wD="$1" wPH="$2" wTO="$3" wRID="$4" wPR="$5" wN=0 wRC wCUR wS
-  local wMAX="${CODEX_FLAG_STARTS:-3}" wFB="${CODEX_FLAG_FALLBACK_MODEL-gpt-6-astra}" wFBN="${CODEX_FLAG_FALLBACK_STARTS:-2}"
+  local wMAX="$FLAG_STARTS" wFB="$FB_MODEL" wFBN="$FB_STARTS"
   wCUR=$(resolve_model); [ "$wFB" = "$wCUR" ] && wFB=""; [ -n "$wFB" ] || wFBN=0
   wS=$(mktemp -d "${TMPDIR:-/tmp}/codex-writer.XXXXXX"); writer_snap "$wD" "$wS"
   while :; do
     wN=$((wN+1)); CODEX_LAST_LOG=""
-    if [ "$wN" -gt "$wMAX" ]; then CODEX_SCAN_MODEL="$wFB" run_codex_exec "$wD" "$wPH" "$wTO" "$wRID" "$wPR"; wRC=$?
+    if [ "$wN" -gt "$wMAX" ]; then with_model "$wFB" run_codex_exec "$wD" "$wPH" "$wTO" "$wRID" "$wPR"; wRC=$?
     else run_codex_exec "$wD" "$wPH" "$wTO" "$wRID" "$wPR"; wRC=$?; fi
-    [ "$wRC" = 0 ] && { rm -rf "$wS"; return 0; }
-    grep -q 'flagged for possible cybersecurity risk' "$CODEX_LAST_LOG" 2>/dev/null || { rm -rf "$wS"; return "$wRC"; }
+    if [ "$wRC" = 0 ]; then
+      if [ "$wPH" != repair ] && [ "$wN" -le "$wMAX" ] && [ "$wFBN" -gt 0 ] && writer_unchanged "$wD" "$wS"; then
+        printf '[%s] %s writer start %s exited 0 having written nothing — starting again on the fallback model %s\n' "$NAME" "$wPH" "$wN" "$wFB" | tee -a "$CODEX_LAST_LOG" >&2
+        wN=$wMAX; sleep "$FLAG_PAUSE"; continue
+      fi
+      rm -rf "$wS"; return 0
+    fi
+    grep -qE "$REFUSE_RX" "$CODEX_LAST_LOG" 2>/dev/null || { rm -rf "$wS"; return "$wRC"; }
     writer_restore "$wD" "$wS"
     if [ "$wN" -ge $((wMAX+wFBN)) ]; then
-      printf '[codex-scan] provider flag on every start (%s) of the %s writer — its files are restored to before the first start; re-run codex-scan on this directory with the same arguments to resume (finished workers are kept)\n' "$wN" "$wPH" | tee -a "$CODEX_LAST_LOG" >&2
+      printf '[%s] provider flag on every start (%s) of the %s writer — its files are restored to before the first start; re-run '"$NAME"' on this directory with the same arguments to resume (finished workers are kept)\n' "$NAME" "$wN" "$wPH" | tee -a "$CODEX_LAST_LOG" >&2
       rm -rf "$wS"; return "$wRC"
     fi
     if [ "$wN" -ge "$wMAX" ]; then
-      printf '[codex-scan] provider flag on %s writer start %s of %s — its files restored, starting again on the fallback model %s\n' "$wPH" "$wN" "$((wMAX+wFBN))" "$wFB" | tee -a "$CODEX_LAST_LOG" >&2
+      printf '[%s] provider flag on %s writer start %s of %s — its files restored, starting again on the fallback model %s\n' "$NAME" "$wPH" "$wN" "$((wMAX+wFBN))" "$wFB" | tee -a "$CODEX_LAST_LOG" >&2
     else
-      printf '[codex-scan] provider flag on %s writer start %s of %s — its files restored, starting again\n' "$wPH" "$wN" "$((wMAX+wFBN))" | tee -a "$CODEX_LAST_LOG" >&2
+      printf '[%s] provider flag on %s writer start %s of %s — its files restored, starting again\n' "$NAME" "$wPH" "$wN" "$((wMAX+wFBN))" | tee -a "$CODEX_LAST_LOG" >&2
     fi
-    sleep "${CODEX_FLAG_PAUSE:-5}"
+    sleep "$FLAG_PAUSE"
   done
 }
 
 # appended to each worker and review exec prompt (their prompt files stay as the skill wrote them): the tool-pinning
 # exemption D1 and D3 already carry, so a repository rule that routes tools through a version manager cannot stop recheck.py
 PIN_NOTE="Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3."
+# a worker's first message: the reference files its lens loads, in full, then the skill's worker prompt and the note
+# above. The list is the lens's `lens-references.json` row, else its row in the skill's recheck.py LENS_REFERENCES; a
+# lens with neither, or a message over CODEX_PACK_CAP characters (codex takes at most 1,048,576 in one input), gets the
+# prompt and the note only, as before. Workers read references more completely given in full than told to open them.
+# <dir> <promptfile>; the skills root is CODEX_SKR
+worker_msg() {
+  PIN_NOTE="$PIN_NOTE" CODEX_PACK_CAP="${CODEX_PACK_CAP:-1000000}" python3 - "$1" "$2" "${CODEX_SKR:-}" <<'PACK_PY'
+import importlib.util, json, os, re, sys
+from pathlib import Path
+d, pf, skr = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+tail = pf.read_text(errors="replace").rstrip("\n") + "\n\n" + os.environ.get("PIN_NOTE", "")
+m = re.fullmatch(r"(.+)-(p\d+)", pf.stem); lens = m.group(1) if m else ""
+refdir = Path(skr) / "llm-sast-scanner" / "references"; stems = []
+if lens and skr and refdir.is_dir():
+    try:
+        rows = json.loads((d / ".llm-sast-scanner-cache" / "lens-references.json").read_text())
+    except Exception:
+        rows = {}
+    if isinstance(rows, dict) and isinstance(rows.get("lenses"), dict):
+        rows = rows["lenses"]
+    row = rows.get(lens) if isinstance(rows, dict) else None
+    stems = [Path(x).stem for x in row if isinstance(x, str)] if isinstance(row, list) else []
+    if not stems:
+        try:
+            spec = importlib.util.spec_from_file_location("recheck_refs", Path(skr) / "llm-sast-scanner-full-scan-loop" / "recheck.py")
+            rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
+            stems = " ".join(getattr(rc, "LENS_REFERENCES", {}).get(lens, [])).split()
+        except Exception:
+            stems = []
+stems = [x for x in dict.fromkeys(stems) if (refdir / f"{x}.md").is_file()]
+pack = ""
+if stems:
+    names = ", ".join(f"{x}.md" for x in stems)
+    pack = ("The reference files your lens loads are delivered below in full, each between a `===== BEGIN REFERENCE <name>.md =====` "
+            "line and a `===== END REFERENCE <name>.md =====` line. This is their complete text: do not open these files again "
+            "with a tool. When your prompt tells you to load your lens's references, these are they. Hold every rule and pattern "
+            "in them against the code of your partition before you judge or clear it.\n"
+            f"Delivered below ({len(stems)}): {names}.\n"
+            "If this message shows a `tokens truncated` marker, or the `===== END REFERENCE <name>.md =====` line of a reference "
+            "listed above is not in your context, this message was shortened after delivery: read each such reference in full "
+            f"from `{refdir}/` with a tool before you judge or clear anything.\n")
+    pack += "".join(f"\n===== BEGIN REFERENCE {x}.md =====\n{(refdir / (x + '.md')).read_text()}\n===== END REFERENCE {x}.md =====\n" for x in stems)
+    pack += "\n===== END OF REFERENCES =====\n\n"
+    if len(pack) + len(tail) > int(os.environ.get("CODEX_PACK_CAP", "1000000")):
+        pack = ""
+sys.stdout.write(pack + tail)
+PACK_PY
+}
+# a codex context compaction keeps only the head and tail of a worker's first message, so references delivered in it can
+# be cut. ref_cut reads a finished codex start's rollout (the thread id in its log names it) and prints `<k>/<n>` when the
+# first compaction cut n delivered references and k of them were not shown again in a tool output after the last
+# compaction (a reference counts as shown when 18 of 20 evenly spaced probe lines of it appear); it prints nothing when
+# nothing was cut, the rollout is not found, or the message delivered no references. <log>; the skills root is CODEX_SKR
+ref_cut() {
+  python3 - "$1" "${CODEX_SKR:-}" "${CODEX_HOME:-$HOME/.codex}" <<'CUT_PY'
+import glob, json, re, sys
+from pathlib import Path
+log, skr, ch = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    tids = [m.group(1) for m in (re.search(r'"thread_id":"([^"]+)"', l) for l in open(log, errors="replace")) if m]
+    tid = tids[-1] if tids else None   # a log a restart appended to holds several starts: the last is this one
+except OSError:
+    tid = None
+fs = glob.glob(f"{ch}/sessions/*/*/*/rollout-*{tid}.jsonl") if tid else []
+refdir = Path(skr) / "llm-sast-scanner" / "references"
+if len(fs) != 1 or not refdir.is_dir():
+    sys.exit(0)
+def flat(o):
+    if isinstance(o, str):
+        try:
+            j = json.loads(o)
+        except ValueError:
+            return o
+        return flat(j) if isinstance(j, (list, dict)) else o
+    if isinstance(o, list):
+        return "\n".join(flat(x) for x in o)
+    if isinstance(o, dict):
+        for k in ("text", "output", "content"):
+            if k in o:
+                return flat(o[k])
+    return "" if o is None else str(o)
+def utext(it):
+    return " ".join(c.get("text", "") for c in (it.get("content") or []) if isinstance(c, dict))
+norm = lambda t: re.sub(r"\s+", " ", re.sub(r"[*`]", "", t)).strip()
+first, kept0, after = None, None, []
+for line in open(fs[0], errors="replace"):
+    try:
+        j = json.loads(line)
+    except ValueError:
+        continue
+    p = j.get("payload") or {}
+    if j.get("type") == "compacted":
+        kept = " ".join(utext(it) for it in (p.get("replacement_history") or []) if it.get("role") == "user")
+        kept0 = kept if kept0 is None else kept0
+        after = [kept]
+    elif j.get("type") == "response_item":
+        if p.get("type") == "message" and p.get("role") == "user" and first is None and "===== BEGIN REFERENCE " in utext(p):
+            first = utext(p)
+        elif p.get("type") in ("function_call_output", "custom_tool_call_output") and kept0 is not None:
+            after.append(flat(p.get("output")))
+m = re.search(r"Delivered below \(\d+\): (.+?)\.\n", first or "")
+if kept0 is None or not m:
+    sys.exit(0)
+lost = [x.strip() for x in m.group(1).split(",") if f"===== END REFERENCE {x.strip()} =====" not in kept0]
+if not lost:
+    sys.exit(0)
+blob = norm(re.sub(r"(\\n|\n)\s*\d+[|\t]", " ", " ".join(after)))
+def shown(name):
+    try:
+        L = (refdir / name).read_text(errors="replace").split("\n")
+    except OSError:
+        return True
+    n, pr = len(L), []
+    for k in range(20):
+        i0 = int(n * (k + 0.5) / 20)
+        for d in range(n):
+            hit = next((norm(L[i])[:50] for i in (i0 + d, i0 - d) if 0 <= i < n and len(L[i].strip()) >= 40 and not L[i].lstrip().startswith(("```", "|"))), None)
+            if hit:
+                pr.append(hit); break
+    return not pr or sum(1 for q in pr if q in blob) >= 0.9 * len(pr)
+miss = [x for x in lost if not shown(x)]
+if miss:
+    print(f"{len(miss)}/{len(lost)}")
+CUT_PY
+}
 # internal re-invocations (so xargs -P can roll the pool without export -f)
+if [ "${1:-}" = "__pack" ]; then CODEX_SKR="${4:-${CODEX_SKR:-}}" worker_msg "$2" "$3"; exit $?; fi  # <dir> <promptfile> [skills root]: a worker's first message (tests)
+if [ "${1:-}" = "__refcut" ]; then CODEX_SKR="${3:-${CODEX_SKR:-}}" ref_cut "$2"; exit $?; fi  # <codex log> [skills root]: the compaction cut check (tests)
 if [ "${1:-}" = "__exec" ]; then run_codex_exec "$2" "$3" "$4" "$5" "$6"; exit $?; fi
 if [ "${1:-}" = "__wexec" ]; then run_writer_starts "$2" "$3" "$4" "$5" "$6"; exit $?; fi
 if [ "${1:-}" = "__review" ]; then   # <dir> <promptfile> <timeout> <runid> — a Step 6 review prompt the skill's recheck.py wrote
-  __pf="$3"; run_flag_starts "$2" "review:$(basename "$__pf" .md)" "$4" "$5" "$(cat "$__pf")
+  __pf="$3"; __b=$(basename "$__pf" .md); run_flag_starts "$2" "review:$__b" "$4" "$5" "$(cat "$__pf")
 
-$PIN_NOTE"; exit $?
+$PIN_NOTE" "$2/.llm-sast-scanner-cache/reviews/$__b-results.md"; exit $?
 fi
 if [ "${1:-}" = "__worker" ]; then   # <dir> <promptfile> <timeout> <runid> — dispatch the skill's own worker prompt verbatim
   # a start the provider's classifier refused is started again by run_flag_starts (above), the fallback model last
-  __pf="$3"
-  if [ "${CODEX_DISPATCH_REC:-0}" = 1 ]; then  # STEP 2's dispatch line, the session's: written as this worker starts
-    __b=$(basename "$__pf" .md); __pair="${__b%-p*}/p${__b##*-p}"; __pl="$2/.llm-sast-scanner-cache/scan-plan.md"
-    __pth=$(cd "$2" && python3 "$CODEX_RVREC" --skills "$CODEX_SKR" --paths ".llm-sast-scanner-cache/prompts/$__b.md" "$__pair" 2>/dev/null | sed -nE 's/^(paths [0-9]+\/[0-9]+).*/\1/p' | head -1)
-    __tl=""; grep -q "^$__pair: " "$__pl" 2>/dev/null && __tl=" (re-run: $([ "${CODEX_D2_PASS:-}" = retry ] && echo 'unsealed after the first pass' || echo 'the run resumed'))"
-    printf '%s: exec-%s %s %s%s\n' "$__pair" "$$" "$(date +%Y-%m-%d_%H-%M-%S)" "${__pth:-paths 0/0}" "$__tl" >> "$__pl"  # one line, one append
+  __d="$2"; __pf="$3"; __to="$4"; __rid="$5"; __b=$(basename "$__pf" .md); __pair="${__b%-p*}/p${__b##*-p}"
+  __pl="$__d/.llm-sast-scanner-cache/scan-plan.md"; __own="$__d/.llm-sast-scanner-cache/deep-$__b-results.md"
+  worker_start() {  # [re-run reason]: this start's dispatch line, then its starts
+    if [ "${CODEX_DISPATCH_REC:-0}" = 1 ]; then  # STEP 2's dispatch line, the session's: written as this worker starts
+      __pth=$(cd "$__d" && python3 "$CODEX_RVREC" --skills "$CODEX_SKR" --paths ".llm-sast-scanner-cache/prompts/$__b.md" "$__pair" 2>/dev/null | sed -nE 's/^(paths [0-9]+\/[0-9]+).*/\1/p' | head -1)
+      __tl=""; grep -q "^$__pair: " "$__pl" 2>/dev/null && __tl=" (re-run: ${1:-$([ "${CODEX_D2_PASS:-}" = retry ] && echo 'unsealed after the first pass' || echo 'the run resumed')})"
+      printf '%s: exec-%s %s %s%s\n' "$__pair" "$$" "$(date +%Y-%m-%d_%H-%M-%S)" "${__pth:-paths 0/0}" "$__tl" >> "$__pl"  # one line, one append
+    fi
+    run_flag_starts "$__d" "lens:$__b" "$__to" "$__rid" "$(worker_msg "$__d" "$__pf")" "$__own"
+  }
+  worker_start; __rc=$?
+  # a sealed codex worker whose compaction cut references it was given, and which did not show them again, is not taken
+  # as read: its file is set aside to compaction-cut/ and the pair starts once more at once with a window large enough
+  # not to compact (SCAN_CUT_WINDOW / SCAN_CUT_COMPACT), under the attempt cap; a second cut keeps the file and warns, and
+  # so does a cut in a start that already had that window (a start again in the same window would be cut the same way)
+  if [ "$ENGINE" = codex ] && [ "$__rc" = 0 ] && own_sealed "$__own" && [ -n "${CODEX_LAST_LOG:-}" ]; then
+    __cut=$(ref_cut "$CODEX_LAST_LOG")
+    if [ -n "$__cut" ]; then
+      __n=$(grep -cE "^$__pair: [^ ]+ [^ ]+ paths [0-9]+/[0-9]+" "$__pl" 2>/dev/null || true)
+      if [ "${CODEX_CAP:-0}" -gt 0 ] && [ "${__n:-0}" -ge "${CODEX_CAP:-0}" ]; then
+        printf '[%s] warning: a context compaction cut references this worker was given and %s were not shown again; the pair is at the attempt cap, so its file is kept\n' "$NAME" "$__cut" >> "$CODEX_LAST_LOG"
+        echo "D2  ${YEL}warning${R}: $__pair — a context compaction cut its references ($__cut not shown again); at the attempt cap, file kept" >&2
+      elif [ -n "$CTX_WINDOW" ] && [ "$CTX_WINDOW" -ge "${SCAN_CUT_WINDOW-872000}" ] 2>/dev/null; then
+        printf '[%s] warning: a context compaction cut references this worker was given and %s were not shown again; the start already had the largest window, so its file is kept\n' "$NAME" "$__cut" >> "$CODEX_LAST_LOG"
+        echo "D2  ${YEL}warning${R}: $__pair — a context compaction cut its references ($__cut not shown again); already at the largest window, file kept" >&2
+      else
+        mkdir -p "$__d/.llm-sast-scanner-cache/compaction-cut" && mv "$__own" "$__d/.llm-sast-scanner-cache/compaction-cut/deep-$__b-results.md.$__rid.$(date +%Y%m%d-%H%M%S)"
+        printf '[%s] a context compaction cut references this worker was given and %s were not shown again — file set aside to compaction-cut/, started again with a %s-token window\n' "$NAME" "$__cut" "${SCAN_CUT_WINDOW-872000}" >> "$CODEX_LAST_LOG"
+        echo "D2  $__pair — a context compaction cut its references ($__cut not shown again): file set aside, started again with a larger window" >&2
+        CTX_WINDOW="${SCAN_CUT_WINDOW-872000}"; CTX_COMPACT="${SCAN_CUT_COMPACT-800000}"
+        worker_start "references cut by a context compaction"; __rc=$?
+        if [ "$__rc" = 0 ] && own_sealed "$__own" && [ -n "${CODEX_LAST_LOG:-}" ]; then
+          __cut=$(ref_cut "$CODEX_LAST_LOG")
+          if [ -n "$__cut" ]; then
+            printf '[%s] warning: the larger-window start was cut by a context compaction too (%s not shown again) — its file is kept\n' "$NAME" "$__cut" >> "$CODEX_LAST_LOG"
+            echo "D2  ${YEL}warning${R}: $__pair — cut by a context compaction again ($__cut not shown again); file kept" >&2
+          fi
+        fi
+      fi
+    fi
   fi
-  run_flag_starts "$2" "lens:$(basename "$__pf" .md)" "$4" "$5" "$(cat "$__pf")
-
-$PIN_NOTE"; exit $?
+  # a pair still unsealed when no further start is coming (the retry pass, or the attempt cap reached) gets back the newest
+  # file this run set aside — sealed, but cut by a compaction — with a warning; an unsealed partial is moved aside, kept
+  if [ "$ENGINE" = codex ] && ! own_sealed "$__own"; then
+    __n=$(grep -cE "^$__pair: [^ ]+ [^ ]+ paths [0-9]+/[0-9]+" "$__pl" 2>/dev/null || true)
+    if [ "${CODEX_D2_PASS:-}" = retry ] || { [ "${CODEX_CAP:-0}" -gt 0 ] && [ "${__n:-0}" -ge "${CODEX_CAP:-0}" ]; }; then
+      __cc="$__d/.llm-sast-scanner-cache/compaction-cut"
+      __kept=$(ls -t "$__cc/deep-$__b-results.md.$__rid."* 2>/dev/null | grep -v '\.unsealed$' | while IFS= read -r __f; do own_sealed "$__f" && { printf '%s' "$__f"; break; }; done)
+      if [ -n "$__kept" ]; then
+        [ -f "$__own" ] && mv "$__own" "$__cc/deep-$__b-results.md.$__rid.$(date +%Y%m%d-%H%M%S).unsealed"
+        mv "$__kept" "$__own"
+        printf '[%s] warning: no start after the context compaction cut finished — the cut start'"'"'s file is kept, not read in full (%s)\n' "$NAME" "${__kept##*/}" >> "${CODEX_LAST_LOG:-/dev/null}"
+        echo "D2  ${YEL}warning${R}: $__pair — no start after the context compaction cut finished; the cut start's file is kept (not read in full)" >&2
+        __rc=0
+      fi
+    fi
+  fi
+  exit "$__rc"
 fi
 if [ "${1:-}" = "--usage" ]; then aggregate_usage "${2:-.}"; exit 0; fi
 
 # ----------------------------------------------------------------- orchestrator (main) --
-DIR="${1:?usage: codex-scan <dir> [adv=critical,high,medium] [lenses=l1,l2,...]}"
+DIR="${1:?usage: $NAME <dir> [adv=critical,high,medium] [lenses=l1,l2,...]}"
 shift || true
 ADV="critical,high,medium"; LENSES_IN=""; NEWSCAN=0
 for a in "$@"; do
@@ -629,41 +1056,46 @@ for a in "$@"; do
   esac
 done
 [ -n "$ADV" ] || ADV="critical,high,medium"   # guard a malformed/empty adv= so Step 6 always gets a value
-DIR=$(cd "$DIR" 2>/dev/null && pwd) || { echo "codex-scan: no such dir" >&2; exit 1; }
-case "$DIR" in *" "*) echo "codex-scan: target path contains a space — unsupported" >&2; exit 1 ;; esac
+DIR=$(cd "$DIR" 2>/dev/null && pwd) || { echo "$NAME: no such dir" >&2; exit 1; }
+case "$DIR" in *" "*) echo "$NAME: target path contains a space — unsupported" >&2; exit 1 ;; esac
 CACHE="$DIR/.llm-sast-scanner-cache"; mkdir -p "$CACHE"
 # this wrapper's own files in the target (run logs, last messages) are never code under review: listed in the
 # repo-local .git/info/exclude, which the skill's enumeration honours (--exclude-standard), so a scan never reads them
 GX=$(git -C "$DIR" rev-parse --git-path info/exclude 2>/dev/null) && { case "$GX" in /*) ;; *) GX="$DIR/$GX" ;; esac; mkdir -p "$(dirname "$GX")"
   cx_=".llm-sast-scanner-cache/"; [ -n "$(git -C "$DIR" ls-files -- .llm-sast-scanner-cache 2>/dev/null | head -1)" ] && cx_=""  # a cache tracked on purpose stays visible
-  for pat in "codex-run-*.log" "codex-last-message-*.txt" $cx_; do grep -qxF "$pat" "$GX" 2>/dev/null || echo "$pat" >> "$GX"; done; }
+  XPATS=("codex-run-*.log" "codex-last-message-*.txt"); [ "$ENGINE" = devin ] && XPATS=("devin-run-*.log" "devin-transcript-*.json" "devin-transcript.json")
+  for pat in "${XPATS[@]}" $cx_; do grep -qxF "$pat" "$GX" 2>/dev/null || echo "$pat" >> "$GX"; done; }
 # skills tripwire: the installed skills' digests now, compared on every exit — a run that changes the installed skill
 # files (a symlinked install is the repo itself) is named loudly at the end, and nothing is restored
 # reports guard: every report in the target root hashed and copied now; on every exit, an earlier run's report the run
 # changed is restored from that copy (the altered one kept in the cache) and the recheck recorded again
-SKM=""; RPM=""
+SKM=""; RPM=""; SCAN_FLAG_TALLY=""  # the run's own tally is made before D2: one inherited from the environment is never removed
 if postrun_on; then SKM=$(mktemp "${TMPDIR:-/tmp}/sast-skills.XXXXXX") && postrun --skills-manifest "$SKM" 2>/dev/null || SKM=""
   postrun_has --reports-manifest && { RPM=$(mktemp "${TMPDIR:-/tmp}/sast-reports.XXXXXX") && postrun --reports-manifest "$RPM" "$DIR" 2>/dev/null || RPM=""; }
-  trap '[ -n "$SKM" ] && postrun --skills-check "$SKM" 2>/dev/null; [ -n "$RPM" ] && postrun --reports-check "$RPM" "$DIR" 2>/dev/null; rm -rf "$SKM" "$RPM" "$RPM.d"' EXIT; fi
-POOL="${CODEX_DEEP_POOL:-50}"; TIMEOUT="${CODEX_DEEP_LENS_TIMEOUT:-10800}"
+  trap '[ -n "$SKM" ] && postrun --skills-check "$SKM" 2>/dev/null; [ -n "$RPM" ] && postrun --reports-check "$RPM" "$DIR" 2>/dev/null; rm -rf "$SKM" "$RPM" "$RPM.d" "${SCAN_FLAG_TALLY:-}"' EXIT
+else trap 'rm -rf "${SCAN_FLAG_TALLY:-}"' EXIT; fi
+POOL="${CODEX_DEEP_POOL:-50}"; [ "$ENGINE" = devin ] && POOL="${DEVIN_DEEP_POOL:-4}"; TIMEOUT="${CODEX_DEEP_LENS_TIMEOUT:-10800}"
 # D3 consolidation (merge + de-dup + Step 6 adversarial over the FULL finding set + report) is one big exec that
 # far outlasts a single lens worker, so D3 has its own budget: default 8h, never below the per-lens timeout; override
 # with CODEX_DEEP_D3_TIMEOUT.
 D3_TIMEOUT="${CODEX_DEEP_D3_TIMEOUT:-$(( TIMEOUT > 28800 ? TIMEOUT : 28800 ))}"
 LENSFILTER="${LENSES_IN//,/ }"
-MODEL_DISP=$(resolve_model); MODEL_DISP="${MODEL_DISP:-(codex default)}"
+MODEL_DISP="$(resolve_model) $(resolve_effort)"; FB_DISP="$FB_MODEL"; SBX_DISP="sandbox ${CODEX_SCAN_SANDBOX:-danger}"
+[ -n "$FB_DISP" ] && [ "$FB_DISP" != "$(resolve_model)" ] && MODEL_DISP="$MODEL_DISP · fallback $FB_DISP $(resolve_effort)"
+if [ "$ENGINE" = devin ]; then MODEL_DISP="$(resolve_model)"; SBX_DISP="permission dangerous"
+  [ -n "$FB_DISP" ] && [ "$FB_DISP" != "$(resolve_model)" ] && MODEL_DISP="$MODEL_DISP · fallback $FB_DISP"; fi
 RUNID=$(date +%s); start=$RUNID
 HEAD=$(git -C "$DIR" rev-parse HEAD 2>/dev/null || echo nogit)
 PREV=$(cat "$CACHE/deep-run.sha" 2>/dev/null || echo "")
 STALE=0; [ "$HEAD" != "$PREV" ] && STALE=1
 
 if [ "$COLOR" = 1 ]; then
-  echo "${B}${CYN}▶ codex-scan${R}  started ${B}$(date -r "$start" '+%H:%M:%S')${R} ${D}$(date -r "$start" '+%a %b %-d')${R}"
+  echo "${B}${CYN}▶ $NAME${R}  started ${B}$(date -r "$start" '+%H:%M:%S')${R} ${D}$(date -r "$start" '+%a %b %-d')${R}"
   echo "   ${D}dir${R}      ${DIR/#$HOME/~}"
-  echo "   ${D}model${R}    $MODEL_DISP ${D}·${R} sandbox ${CODEX_SCAN_SANDBOX:-danger} ${D}·${R} pool $POOL"
+  echo "   ${D}model${R}    $MODEL_DISP ${D}·${R} $SBX_DISP ${D}·${R} pool $POOL"
   echo "   ${D}adv${R}      $ADV ${D}·${R} ${LENSFILTER:+lenses $LENSFILTER · }HEAD $HEAD ${D}·${R} stale=$STALE${NEWSCAN:+$([ "$NEWSCAN" = 1 ] && printf ' · %snew-scan%s' "$YEL" "$R")}"
 else
-  echo "[codex-scan] started $(date -r "$start")  dir=$DIR  adv=$ADV  lenses=${LENSFILTER:-all}  stale=$STALE  new-scan=$NEWSCAN"
+  echo "[$NAME] started $(date -r "$start")  dir=$DIR  model=$MODEL_DISP  adv=$ADV  lenses=${LENSFILTER:-all}  stale=$STALE  new-scan=$NEWSCAN"
 fi
 
 # D1 — the skill's STEP 1 only (scope + partition + per-lens×partition worker prompts), via codex exec.
@@ -682,12 +1114,22 @@ else
   # the cache's recheck.py is the installed skill's before STEP 1 runs: a new-scan's cache holds the earlier run's copy, and
   # a STEP 1 that runs the cache copy would read this plan with the earlier version's checks
   SKR0="$HOME/.codex/skills"; [ -d "$SKR0/llm-sast-scanner" ] || SKR0="$HOME/.agents/skills"; [ -d "$SKR0/llm-sast-scanner" ] || SKR0="$HOME/.claude/skills"
+  [ "$ENGINE" = devin ] && { SKR0="$HOME/.agents/skills"; [ -d "$SKR0/llm-sast-scanner" ] || SKR0="$HOME/.claude/skills"; [ -d "$SKR0/llm-sast-scanner" ] || SKR0="$HOME/.codex/skills"; }
   [ -f "$SKR0/llm-sast-scanner-full-scan-loop/recheck.py" ] && cp -p "$SKR0/llm-sast-scanner-full-scan-loop/recheck.py" "$CACHE/recheck.py"
   D1_PROMPT="Perform ONLY STEP 1 of the llm-sast-scanner-full-scan-loop skill on this repository. Produce exactly the STEP 1 artifacts the skill directs, using the skill's own recheck.py: .llm-sast-scanner-cache/scan-plan.md (with the lens derivation table, 'base lenses:' and 'added lenses:' rows, the '## Entry points' list, and the 'partition count:' row from recheck.py --partitions), .llm-sast-scanner-cache/scope-manifest.txt, every .llm-sast-scanner-cache/partition-p<k>-manifest.txt, every .llm-sast-scanner-cache/prompts/<lens>-p<n>.md worker prompt, the <lens>-agent-procedure.md files, and lens-references.json. Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3. This scan's STEP 6 adversarial severities are adv=$ADV: record the scan-plan \`adv:\` configuration line as exactly \`adv: $ADV\` (configuration only — STEP 1 runs no Step 6 validation), and include \`adv=$ADV\` in the scan-plan \`invocation:\` line, so the adversarial scope is recorded from STEP 1 instead of corrected at STEP 3.${D1_NS} Then STOP: do NOT begin STEP 2, do NOT dispatch or simulate any lens/partition worker, do NOT write any worker result deep-*-results.md (moving an earlier run's worker files aside, as STEP 1 directs, is STEP 1's), do NOT run STEP 3 or write any report. ONLY after every one of those artifacts — scan-plan.md, scope-manifest.txt, all partition-p*-manifest.txt, AND a prompts/<lens>-p<n>.md worker prompt for every base and added lens across its partitions — is fully written, append exactly this line as the final line of scan-plan.md and exit: <!-- STEP1-COMPLETE -->"
-  "$SELF" __exec "$DIR" d1 "$TIMEOUT" "$RUNID" "$D1_PROMPT"
+  d1sig() { find "$CACHE" -exec stat -f '%N %z %m' {} + 2>/dev/null | LC_ALL=C sort | cksum; }  # every path, size and mtime
+  D1S0=$(d1sig)
+  "$SELF" __exec "$DIR" d1 "$TIMEOUT" "$RUNID" "$D1_PROMPT"; D1RC=$?
+  # a STEP 1 that exited 0 and left the cache exactly as it found it was declined by the model: with nothing moved, it is
+  # started once more on the fallback model; one that moved or wrote anything is never started again here (see below)
+  D1FB="$FB_MODEL"; [ "$D1FB" = "$(resolve_model)" ] && D1FB=""
+  if ! step1_done && [ "$D1RC" = 0 ] && [ -n "$D1FB" ] && [ "$FB_STARTS" -gt 0 ] && [ "$(d1sig)" = "$D1S0" ]; then
+    echo "${YEL}D1  STEP 1 exited 0 and wrote nothing${R} — starting it once more on the fallback model $D1FB"
+    with_model "$D1FB" "$SELF" __exec "$DIR" d1 "$TIMEOUT" "$RUNID" "$D1_PROMPT"
+  fi
   if ! step1_done; then
-    d1l_=$(grep -l 'phase=d1 ' "$DIR"/codex-run-*.log 2>/dev/null | tail -1)
-    [ -n "$d1l_" ] && grep -q 'flagged for possible cybersecurity risk' "$d1l_" && echo "${RED}D1: the provider's classifier refused STEP 1${R} (flagged for possible cybersecurity risk) — see $d1l_; STEP 1 is not started again here, because a new-scan STEP 1 moves the earlier run's files." >&2
+    d1l_=$(grep -l 'phase=d1 ' "$DIR"/$LOGPFX-*.log 2>/dev/null | tail -1)
+    [ -n "$d1l_" ] && grep -qE "$REFUSE_RX" "$d1l_" && echo "${RED}D1: the provider refused STEP 1${R} ($(grep -oE "$REFUSE_RX" "$d1l_" | head -1)) — see $d1l_; STEP 1 is not started again here, because a new-scan STEP 1 moves the earlier run's files." >&2
     echo "${RED}D1 FAILED${R}: STEP 1 did not complete (no STEP1-COMPLETE sentinel / no prompts); re-run to retry." >&2; exit 1
   fi
   # the plan's `wrapper:` row is the version every later reading gates on: one STEP 1 wrote the earlier plan's. STEP 1's
@@ -706,6 +1148,7 @@ printf '%s\n' "$HEAD" >"$CACHE/deep-run.sha"
 # (`<repo>_sast_report-…`) — skills of an earlier version are run the way they were written: no row, no prefix
 iv() { sed -nE 's/^[[:space:]]*version:[[:space:]]*"?([0-9.]+)"?.*/\1/p' "$1" 2>/dev/null | head -1; }
 SKR="$HOME/.codex/skills"; [ -d "$SKR/llm-sast-scanner" ] || SKR="$HOME/.agents/skills"; [ -d "$SKR/llm-sast-scanner" ] || SKR="$HOME/.claude/skills"  # the install codex reads first
+[ "$ENGINE" = devin ] && { SKR="$HOME/.agents/skills"; [ -d "$SKR/llm-sast-scanner" ] || SKR="$HOME/.claude/skills"; [ -d "$SKR/llm-sast-scanner" ] || SKR="$HOME/.codex/skills"; }  # the install Devin reads first
 # Step 6 review fan-out: an installed recheck.py that answers --review-pending says, for this plan, which part of STEP 3
 # is next; this wrapper is then the session that dispatches the review workers between the writer's two parts
 RVREC="$SKR/llm-sast-scanner-full-scan-loop/recheck.py"; REVIEWS=0; grep -q -- '--review-pending' "$RVREC" 2>/dev/null && REVIEWS=1
@@ -825,8 +1268,8 @@ version_off() { local f p n=0 out=""; for f in "$@"; do [ -f "$f" ] || continue
 stop_versions() {
   echo "${RED}✖ STOPPED $1${R}: $NOFF worker file(s) of this plan were written under other skill versions than the installed ones ($WANT):$OFF" >&2
   echo "       Each fails its STEP 2 gate under the installed skills, so STEP 3 cannot start honestly. Choose one:" >&2
-  echo "         1. re-run the workers under the installed skills:   codex-scan $DIR new-scan" >&2
-  echo "         2. finish on the version the run started with: install those skill versions, then re-run codex-scan $DIR" >&2
+  echo "         1. re-run the workers under the installed skills:   $NAME $DIR new-scan" >&2
+  echo "         2. finish on the version the run started with: install those skill versions, then re-run $NAME $DIR" >&2
   aggregate_usage "$DIR" "$RUNID" "" "$(( $(date +%s)-start ))"; exit 4; }
 KEPT=""; for pf in $DISPATCH; do case " $PENDING " in *" $pf "*) ;; *) KEPT="$KEPT $CACHE/deep-$(basename "$pf" .md)-results.md" ;; esac; done
 version_off $KEPT; [ "$NOFF" -gt 0 ] && stop_versions "before D2 (no worker run)"
@@ -857,6 +1300,7 @@ export CODEX_DISPATCH_REC=$POOLREC CODEX_RVREC="$RVREC" CODEX_SKR="$SKR" CODEX_D
 # run or a resumed one, and one still unsealed is recorded `worker not run:` before STEP 3. Only a plan whose dispatch lines
 # this wrapper writes (POOLREC) at a skill version with the five-attempt cap is counted; any other runs as before
 CAP=0; [ "$POOLREC" = 1 ] && plan_ge "$CACHE/scan-plan.md" 2 30 28 && CAP=5
+export CODEX_CAP=$CAP
 pair_of() { local b; b=$(basename "$1" .md); printf '%s/p%s' "${b%-p*}" "${b##*-p}"; }
 n_att() { grep -cE "^$1: [^ ]+ [^ ]+ paths [0-9]+/[0-9]+" "$CACHE/scan-plan.md" 2>/dev/null || true; }
 under_cap() {  # the prompts given, less those whose pair already holds CAP dispatch lines
@@ -866,6 +1310,8 @@ under_cap() {  # the prompts given, less those whose pair already holds CAP disp
   echo "${out# }"
 }
 PENDING=$(under_cap $PENDING)
+# the run's tally for its switch to the fallback model (run_flag_starts): one per invocation, outside the target
+SCAN_FLAG_TALLY=$(mktemp -d "${TMPDIR:-/tmp}/$NAME-flags.XXXXXX" 2>/dev/null) || SCAN_FLAG_TALLY=""; export SCAN_FLAG_TALLY
 if [ -n "$PENDING" ]; then echo "D2  running $(printf '%s\n' $PENDING | grep -c .) (pool $POOL, <= $((TIMEOUT/60))m each)"; run_d2 $PENDING; fi
 RETRY=$(CAPQ=1 under_cap $(pending_list))  # quiet: the first pass named the pairs at the cap
 if [ -n "$RETRY" ]; then echo "D2  retry $(printf '%s\n' $RETRY | grep -c .)"; CODEX_D2_PASS=retry; run_d2 $RETRY; fi
@@ -886,9 +1332,9 @@ for pf in $DISPATCH; do base=$(basename "$pf" .md); result_done "$CACHE/deep-$ba
 if [ -n "${FAILED# }" ]; then
   echo "${RED}ABORT${R}: workers did not complete (no sentinel):${FAILED}" >&2
   for b in $FAILED; do
-    lg=$(grep -l "phase=lens:$b " "$DIR"/codex-run-*.log 2>/dev/null | tail -1)
+    lg=$(grep -l "phase=lens:$b " "$DIR"/$LOGPFX-*.log 2>/dev/null | tail -1)
     [ -n "$lg" ] || continue
-    reason=$(python3 - "$lg" <<'PYR'
+    reason=$(python3 - "$lg" "$NAME" <<'PYR'
 import json,sys
 msg=""; nonjson=""
 for ln in open(sys.argv[1],errors="replace"):
@@ -899,14 +1345,14 @@ for ln in open(sys.argv[1],errors="replace"):
             if it.get("type") in ("agent_message","reasoning") and it.get("text"): msg=it["text"]
             elif j.get("type")=="error": msg=str(j.get("message") or j)
         except Exception: pass
-    elif t and not t.startswith("[codex-scan]"): nonjson=t
+    elif t and not t.startswith("[" + sys.argv[2] + "]") and t not in ("{", "}") and t[:1] != '"': nonjson=t
 print((msg or nonjson or "(no reason in log)")[:200].replace("\n"," "))
 PYR
 )
     echo "       ${D}$b:${R} $reason" >&2
   done
   echo "       Not running D3 — a partial consolidation would present an incomplete scan as exhaustive." >&2
-  echo "       Re-run codex-scan to resume (completed workers are skipped)." >&2
+  echo "       Re-run $NAME to resume (completed workers are skipped)." >&2
   aggregate_usage "$DIR" "$RUNID" "" "$(( $(date +%s)-start ))"; exit 2
 fi
 
@@ -941,7 +1387,7 @@ else
   [ "$NEWSCAN" = 1 ] && { D3_NSA=" This skill was invoked with the argument \`new-scan\`: apply every STEP 3 rule the skill conditions on new-scan."; D3_NSN=" Write a NEW timestamped report, named as STEP 3 names it ($RNAME); do not overwrite earlier reports."; }
   D3_NS="$D3_NSA$D3_NSN"
   D3_NR=""; [ -n "${NOTRUN# }" ] && D3_NR=", except the files of the pairs scan-plan.md records as \`worker not run:\` under the skill's attempt cap (${NOTRUN# }): each stays exactly as its last worker left it, and STEP 3 treats it as that rule directs — its records dispositioned like any worker's, one \`uncovered:\` line for it in the Worker dispatch appendix, the Executive Summary naming it uncovered"
-  D3_PRE="Perform STEP 3 (consolidation) of the llm-sast-scanner-full-scan-loop skill. Every lens×partition worker file .llm-sast-scanner-cache/deep-*-p*-results.md is already written and ends with its <!-- LLM-SAST-COMPLETE lens=<lens> partition=p<n> ... --> sentinel${D3_NR}; scan-plan.md, scope-manifest.txt and the partition manifests are present. Do NOT re-run or dispatch any worker. Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3. Merge and de-duplicate findings across all worker files exactly as STEP 3 directs (use recheck.py as the skill instructs), run the base skill Step 6 Adversarial Impact Validation ONCE over the consolidated set with adv=$ADV, and write the timestamped report under the name STEP 3 gives it ($RNAME) and render its .html triage view as STEP 3 directs (skill report structure: every finding one Finding Format record, per-severity histogram, a Body/histogram reconciliation line per severity, and a prominent INCOMPLETE warning in the Executive Summary if any worker reported NOT CONVERGED). This run was produced by the codex-scan wrapper, which executes STEP 1, the STEP 2 workers, and this STEP 3 as separate phases; the per-lens deep-*-p*-results.md files, each sealed with its converged completion sentinel, together with the per-worker codex-run-*.log files, ARE the authoritative record that every worker ran. Do NOT add an audit-trail, dispatch-history, at-dispatch-snapshot, or provenance-limitation caveat to the Executive Summary on the basis that the plan's own dispatch record lists fewer workers than ran — this wrapper starts each phase separately, so that is its normal phased design, not an incompleteness; the NOT CONVERGED warning above is unaffected and still required if any worker reports it. Write the ENTIRE report — the Executive Summary and every finding's prose (Description, Impact, remediation, Judge and Adversarial rationale) — in English, regardless of the language of the codebase; translate into English any non-English content from the worker result files you consolidate (they may be written in the codebase's language), and do not match the codebase's language. The only non-English text permitted is identifiers, string literals and file paths quoted verbatim from the code."
+  D3_PRE="Perform STEP 3 (consolidation) of the llm-sast-scanner-full-scan-loop skill. Every lens×partition worker file .llm-sast-scanner-cache/deep-*-p*-results.md is already written and ends with its <!-- LLM-SAST-COMPLETE lens=<lens> partition=p<n> ... --> sentinel${D3_NR}; scan-plan.md, scope-manifest.txt and the partition manifests are present. Do NOT re-run or dispatch any worker. Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3. Merge and de-duplicate findings across all worker files exactly as STEP 3 directs (use recheck.py as the skill instructs), run the base skill Step 6 Adversarial Impact Validation ONCE over the consolidated set with adv=$ADV, and write the timestamped report under the name STEP 3 gives it ($RNAME) and render its .html triage view as STEP 3 directs (skill report structure: every finding one Finding Format record, per-severity histogram, a Body/histogram reconciliation line per severity, and a prominent INCOMPLETE warning in the Executive Summary if any worker reported NOT CONVERGED). This run was produced by the $NAME wrapper, which executes STEP 1, the STEP 2 workers, and this STEP 3 as separate phases; the per-lens deep-*-p*-results.md files, each sealed with its converged completion sentinel, together with the per-worker $LOGPFX-*.log files, ARE the authoritative record that every worker ran. Do NOT add an audit-trail, dispatch-history, at-dispatch-snapshot, or provenance-limitation caveat to the Executive Summary on the basis that the plan's own dispatch record lists fewer workers than ran — this wrapper starts each phase separately, so that is its normal phased design, not an incompleteness; the NOT CONVERGED warning above is unaffected and still required if any worker reports it. Write the ENTIRE report — the Executive Summary and every finding's prose (Description, Impact, remediation, Judge and Adversarial rationale) — in English, regardless of the language of the codebase; translate into English any non-English content from the worker result files you consolidate (they may be written in the codebase's language), and do not match the codebase's language. The only non-English text permitted is identifiers, string literals and file paths quoted verbatim from the code."
   D3_POST=" As the single writer, update .llm-sast-scanner-cache/project-memory.md per the Project Memory Protocol. Append <!-- LLM-SAST-COMPLETE --> as the report's final line."
   D3_PROMPT="$D3_PRE$D3_NS$D3_POST"
   d3_own() {  # the plan's last report: row when it names this run's report — a file in the target root, its name timestamp
@@ -1080,13 +1526,14 @@ PYR
         [ -n "$send" ] || { echo "${RED}D3 repair not started${R} — its prompt failed the check: $(printf '%s\n' "$out" | grep -v ' line(s) for ' | head -3 | tr '\n' ' ' | cut -c1-300)"; return 1; }
         echo "D3  repair — the recorded set names $n mismatch(es) (<= $((D3_TIMEOUT/60))m) ..."
         local n0; n0=$(nsets)
-        SAST_WRITER_START=1 "$SELF" __wexec "$DIR" repair "$D3_TIMEOUT" "$RUNID" "$send"
+        xHOLD=1; SAST_WRITER_START=1 "$SELF" __wexec "$DIR" repair "$D3_TIMEOUT" "$RUNID" "$send"
         wsets "$n0" "the repair"
         REPAIRED=1
         if ! tail -3 "$DIR/$rn" 2>/dev/null | grep -q '<!-- LLM-SAST-COMPLETE -->'; then
           for f in "$bk"/*; do case "$(basename "$f")" in "$rn") cp -p "$f" "$DIR/$rn" ;; *) cp -p "$f" "$CACHE/" ;; esac; done
           echo "${RED}D3 the repair left the report without its sentinel${R} — the report, table, memory and join restored from before it ($bk)"
         fi
+        xHOLD=0; [ "${xINTR:-0}" = 1 ] && on_int  # a Ctrl-C during the repair start ends the run here, after the restore
         return 0
       }
       A=0; PB=0; DISP=0; NEEDB=0; FIXA=""; FIXB=""; RP=0; REPAIRED=0
@@ -1147,11 +1594,11 @@ fi
 [ "$D3RAN" = 1 ] && postrun_on && postrun "$DIR" "$start" --this-run
 
 secs=$(( $(date +%s)-start ))
-osascript -e "display notification \"scan done after $(dur $secs)\" with title \"codex-scan: finished\" sound name \"Glass\"" 2>/dev/null
+osascript -e "display notification \"scan done after $(dur $secs)\" with title \"$NAME: finished\" sound name \"Glass\"" 2>/dev/null
 printf '\a'
 if [ -n "$REPORT" ] && tail -3 "$REPORT" | grep -q '<!-- LLM-SAST-COMPLETE -->'; then
   if [ "$COLOR" = 1 ]; then echo "${B}${GRN}✔ scan finished${R} in ${B}$(dur $secs)${R} ${D}($(date '+%H:%M:%S'))${R}"; echo "   ${D}report${R}   ${REPORT/#$HOME/~}"; for g in html md; do [ -f "${REPORT%.md}.grouped.$g" ] && echo "   ${D}grouped${R}  ${REPORT%.md}.grouped.$g" | sed "s|$HOME|~|"; done
-  else echo "[codex-scan] done  ${secs}s  report=$REPORT$(for g in html md; do [ -f "${REPORT%.md}.grouped.$g" ] && printf '  grouped.%s=%s' "$g" "${REPORT%.md}.grouped.$g"; done)"; fi
+  else echo "[$NAME] done  ${secs}s  report=$REPORT$(for g in html md; do [ -f "${REPORT%.md}.grouped.$g" ] && printf '  grouped.%s=%s' "$g" "${REPORT%.md}.grouped.$g"; done)"; fi
   RC=0
 else echo "${RED}✖ D3 produced no complete report${R}; check $DIR" >&2; RC=3; fi
 aggregate_usage "$DIR" "$RUNID" "" "$secs"

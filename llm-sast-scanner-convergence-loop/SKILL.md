@@ -10,7 +10,7 @@ description: >
   consolidator writes a timestamped consolidated report from their verdicts.
   With mode=single it runs the entire convergence loop in one context (strongest convergence/coverage guarantee).
 metadata:
-  version: "1.20.4"
+  version: "1.20.5"
   domain: application-security
   wraps: llm-sast-scanner
 ---
@@ -503,6 +503,14 @@ GROUND RULES
       * electron_desktop_security ← "electron"/"electron-builder"/"@electron/remote"/"nw" in package.json / BrowserWindow|BrowserView|webPreferences|contextBridge|nodeIntegration in *.js|*.mjs|*.cjs|*.ts|*.jsx|*.tsx / *preload* / electron-builder.{yml,yaml,json} / nwjs config
       * smart_contract_security ← *.sol / *.vy
       * solana_smart_contract_security ← Solana/Anchor programs (Rust): *.rs carrying a Solana/Anchor signal (`solana_program`·`anchor_lang`·`declare_id!`·`#[program]`·`#[account]`) / Anchor.toml / Cargo.toml deps `solana-program`·`anchor-lang`·`spl-token`. (A Solana/Anchor signal is REQUIRED — bare *.rs is generic Rust, NOT Solana; content-probe the manifest for these markers.)
+      * move_aptos_security ← Move / Aptos / Sui modules: *.move / Move.toml / `module <addr>::<name>` / `aptos_framework`·`sui::`·`move_to(`
+      * tron_smart_contract_security ← TRON / TVM contracts: `tronbox.js` / `tronweb`·`@tronprotocol` / TRON network names
+        `shasta`·`nile` / TRON·TVM·Stake 2.0 named in comments or docs / TRON base58 addresses (`T` + 33 chars) in deploy
+        scripts / modules under explicit TRON paths. Loads in addition to smart_contract_security.
+      * substrate_pallet_security ← Substrate / Polkadot FRAME & XCM: Cargo.toml deps `frame-support`·`frame-system`·
+        `xcm-executor`·`polkadot-sdk`·`cumulus-*` / sources with `construct_runtime!`·`#[frame_support::pallet]`·
+        `type CallFilter`·`XcmConfig` / `runtime/`·`pallets/` crates of a Rust repo. (A FRAME/XCM signal is REQUIRED — bare
+        *.rs is generic Rust, NOT Substrate.)
       * aspnet_security_misconfig ← *.cs / *.aspx / *.cshtml / *.csproj / web.config
       * jndi_injection, expression_language_injection ← JVM sources *.java / *.kt / *.scala (+ pom.xml / build.gradle)
       * server_side_prototype_pollution ← Node backend (*.js / *.ts + package.json)

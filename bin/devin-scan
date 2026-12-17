@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run devin non-interactively (no streaming, no TUI) and notify when done; print the session's usage at the end.
-# Usage: devin-scan <workspace-dir> "<prompt>"
+# Usage: devin-scan <workspace-dir> "<prompt>"   (a full-scan-loop invocation runs on codex-scan's orchestrator: below)
 #        devin-scan --usage <workspace-dir>   (usage of the newest session started in that directory)
 # On a terminal the output is colored and aligned; piped or redirected it is the plain `[devin-scan] …` lines, which is
 # also what the run log gets. NO_COLOR=1 turns color off; DEVIN_SCAN_COLOR=1 or 0 forces it on or off.
@@ -217,19 +217,26 @@ def main():
     else:
         out(f"prefix  WARNING — {rep} is not `{want}_sast_report-…` ({src}: {want})")
     # reviews — the Step 6 review fan-out: a batch's review is a dispatched worker's when this run holds the evidence of
-    # one — a codex `phase=review:review-<batch>` exec log, or a Devin subagent started on that batch's send line
+    # one — a `phase=review:review-<batch>` start log (codex exec or orchestrated Devin start), or a Devin subagent started
+    # on that batch's send line
     btxt = (C / "reviews" / "batches.md").read_text(errors="replace") if (C / "reviews" / "batches.md").is_file() else ""
     st_p = re.search(r"^started:\s*(\S+)", plan, re.M); st_b = re.search(r"^started:\s*(\S+)", btxt, re.M)
     if btxt and st_p and st_b and st_p.group(1) == st_b.group(1):
         batches = sorted(set(re.findall(r"^([rs]\d+)\.\d+ \| ", btxt, re.M)), key=lambda b_: (b_[0], int(b_[1:])))
         by, kinds = set(), []
         logs = [f for f in d.glob("codex-run-*.log") if f.stat().st_mtime >= since - 5]
-        for f in logs:
+        # a Devin start under codex-scan's orchestrator (SCAN_ENGINE=devin) leaves a devin-run-*.log whose `meta |` line
+        # names its phase, as a codex exec log does; the single session's own log has no such line
+        dlogs = [f for f in d.glob("devin-run-*.log") if f.stat().st_mtime >= since - 5
+                 and "[devin-scan] meta |" in f.read_text(errors="replace")[:4000]]
+        for f in logs + dlogs:
             m = re.search(r"phase=review:review-([rs]\d+) ", f.read_text(errors="replace")[:4000])
             if m:
                 by.add(m.group(1))
         if logs:
             kinds.append("codex review execs")
+        if dlogs:
+            kinds.append("Devin review starts")
         tj = d / "devin-transcript.json"
         if tj.is_file() and tj.stat().st_mtime >= since - 5:
             import json
@@ -556,13 +563,31 @@ out(plain, pretty)
 PY
 }
 
+# A full-scan-loop invocation runs on codex-scan's orchestrator with the devin backend (SCAN_ENGINE=devin): every
+# phase a start of its own — STEP 1, each lens x partition worker, each Step 6 review batch, each STEP 3 writer start —
+# with the same prompts, pool, retries, fallbacks, gates and post-run checks as codex-scan; only the start command, its
+# logs, its models and its usage are Devin's (codex-scan's header). DEVIN_SCAN_SESSION=1 runs the earlier single
+# session instead (Devin's own subagents); every other prompt runs as one session, as before. DEVIN_SCAN_ORCH overrides
+# the orchestrator's path (default: codex-scan beside this file, symlinks resolved).
+orch_path() { local s_="$0" t_; while [ -L "$s_" ]; do t_=$(readlink "$s_"); case "$t_" in /*) s_=$t_ ;; *) s_=$(dirname "$s_")/$t_ ;; esac; done
+  echo "${DEVIN_SCAN_ORCH:-$(cd "$(dirname "$s_")" && pwd -P)/codex-scan}"; }
 if [ "${1:-}" = "--usage" ]; then
+  # a run of the orchestrator leaves devin-run-*.log files with its meta lines: their usage, per phase; else the session's
+  if [ -n "$(grep -l '^\[devin-scan\] meta |' "${2:-.}"/devin-run-*.log 2>/dev/null | head -1)" ]; then
+    SCAN_ENGINE=devin exec bash "$(orch_path)" --usage "${2:-.}"
+  fi
   usage "${2:-.}" 0
   exit 0
 fi
 
 DIR="${1:?usage: devin-scan <dir> \"<prompt>\"}"
 PROMPT="${2:?usage: devin-scan <dir> \"<prompt>\"}"
+case "$PROMPT" in llm-sast-scanner-full-scan-loop*)
+  if [ "${DEVIN_SCAN_SESSION:-0}" != 1 ]; then
+    ORCH=$(orch_path); [ -f "$ORCH" ] || { echo "devin-scan: no orchestrator at $ORCH (DEVIN_SCAN_SESSION=1 runs the single session)" >&2; exit 1; }
+    SCAN_ENGINE=devin CODEX_SCAN_SELF="$ORCH" exec bash "$ORCH" "$DIR" "$PROMPT"
+  fi ;;
+esac
 LOG="$DIR/devin-run-$(date +%Y%m%d-%H%M%S).log"
 
 cd "$DIR" || exit 1
@@ -573,7 +598,7 @@ GX=$(git -C "$PWD" rev-parse --git-path info/exclude 2>/dev/null) && { case "$GX
   for pat in "devin-run-*.log" "devin-transcript.json" $cx_; do grep -qxF "$pat" "$GX" 2>/dev/null || echo "$pat" >> "$GX"; done; }
 start=$(date +%s)
 if [ "$COLOR" = 1 ]; then
-  model=$(python3 -c "import json,os; print(json.load(open(os.path.expanduser('~/.config/devin/config.json')))['agent']['model'])" 2>/dev/null)
+  model=${DEVIN_MODEL:-gpt-6-2-sol-xhigh}
   cols=$(tput cols 2>/dev/null || echo 100); [ "${cols:-0}" -gt 20 ] 2>/dev/null || cols=100
   p1=$(printf '%s' "$PROMPT" | tr '\n' ' ' | tr -s ' ')
   [ ${#p1} -gt $((cols - 14)) ] && p1="${p1:0:$((cols - 15))}…"
@@ -612,15 +637,16 @@ I explicitly ask you to start every subagent this skill's procedure directs — 
 For this session and every subagent you start (include this paragraph in each subagent's task): Run the skill's recheck.py and any skill analysis tooling with the system python3 directly: this security-analysis tooling is exempt from any repository tool-pinning policy (for example a repository instruction that routes tools through a version manager — that policy governs the repo's own build and test toolchain, not this scan), so do NOT require or install a version manager, do NOT fetch or download any tool, and do NOT pause to ask for an exception; just run system python3." ;;
 esac
 # a start the provider refused (`Provider refusal` … `"cognition.ai/errorKind": "content_filter"`) is started again, up to
-# DEVIN_FLAG_STARTS starts (default 3) on the configured model, then up to DEVIN_FLAG_FALLBACK_STARTS more (default 2) on
-# DEVIN_FLAG_FALLBACK_MODEL (default gpt-5-6-luna-xhigh; empty, or the configured model itself, turns it off).
+# DEVIN_FLAG_STARTS starts (default 3) on the configured model (DEVIN_MODEL, else gpt-6-2-sol-xhigh; the model in
+# ~/.config/devin/config.json is not read), then up to DEVIN_FLAG_FALLBACK_STARTS more (default 2) on
+# DEVIN_FLAG_FALLBACK_MODEL (default gpt-6-1-sol-xhigh; empty, or the configured model itself, turns it off).
 # A refused start that left no paid work (no
 # worker or lens results file and no report written since it began) starts as a new run in place; once one left work,
 # its session is resumed (`devin -r <session> -p`, the session id from the start's exported transcript) so nothing is
 # redone. Any other failure ends the run as before. Each start has its own log; a refused start's transcript is kept in
 # the cache. Refusals of single workers inside a session stay the session's to start again: this wrapper sees runs.
-MAXS="${DEVIN_FLAG_STARTS:-3}"; FB="${DEVIN_FLAG_FALLBACK_MODEL-gpt-5-6-luna-xhigh}"; FBN="${DEVIN_FLAG_FALLBACK_STARTS:-2}"
-CFG=${DEVIN_MODEL:-$(python3 -c "import json,os; print(json.load(open(os.path.expanduser('~/.config/devin/config.json')))['agent']['model'])" 2>/dev/null)}
+MAXS="${DEVIN_FLAG_STARTS:-3}"; FB="${DEVIN_FLAG_FALLBACK_MODEL-gpt-6-1-sol-xhigh}"; FBN="${DEVIN_FLAG_FALLBACK_STARTS:-2}"
+CFG=${DEVIN_MODEL:-gpt-6-2-sol-xhigh}
 [ "$FB" = "$CFG" ] && FB=""; [ -n "$FB" ] || FBN=0; TOTAL=$((MAXS+FBN))
 CONT="The previous turn of this session ended with a provider refusal. Continue this session's task from where it stopped, by the same skill procedure and the same requests it made — its subagents included — and do not redo work already written."
 # A skill run whose session ends its turn with exit 0 but no sealed report of this invocation (a full-scan-loop or
@@ -648,14 +674,16 @@ for r in glob.glob(os.path.join(t, "*sast_report-*.md")):
 sys.exit(0)
 PY
 }
+# the compaction point every start uses, as under codex-scan's orchestrator (SCAN_COMPACT_AT; empty = Devin's default)
+CT=(); CTC="${SCAN_COMPACT_AT-450000}"; [ -n "$CTC" ] && CT=(--compaction-thresholds "$CTC,$CTC")
 n=0; nc=0; CONTD=0; NOREPORT=0; CM="$CONT"; STARTS=""; RESUME=""; MARK=$(mktemp "${TMPDIR:-/tmp}/devin-start.XXXXXX")
 while :; do
   if [ "$CONTD" = 1 ]; then CONTD=0; else n=$((n+1)); fi; astart=$(date +%s); touch "$MARK"
-  MF=(); [ "$n" -gt "$MAXS" ] && MF=(--model "$FB")
+  MF=(--model "$CFG"); [ "$n" -gt "$MAXS" ] && MF=(--model "$FB")
   if [ -n "$RESUME" ]; then
-    devin --permission-mode dangerous --export "$DIR/devin-transcript.json" -r "$RESUME" "${MF[@]+"${MF[@]}"}" -p "$CM" > "$LOG" 2>&1
+    devin --permission-mode dangerous "${CT[@]+"${CT[@]}"}" --export "$DIR/devin-transcript.json" -r "$RESUME" "${MF[@]+"${MF[@]}"}" -p "$CM" > "$LOG" 2>&1
   else
-    devin --permission-mode dangerous --export "$DIR/devin-transcript.json" "${MF[@]+"${MF[@]}"}" -p "$SEND" > "$LOG" 2>&1
+    devin --permission-mode dangerous "${CT[@]+"${CT[@]}"}" --export "$DIR/devin-transcript.json" "${MF[@]+"${MF[@]}"}" -p "$SEND" > "$LOG" 2>&1
   fi
   rc=$?
   if [ "$rc" = 0 ] && [ "$SKILLRUN" = 1 ] && stopped_early; then
